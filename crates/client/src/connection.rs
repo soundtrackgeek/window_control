@@ -178,6 +178,18 @@ pub async fn attach_and_start_session(
             other => bail!("unexpected response while attaching: {other:?}"),
         };
 
+    let audio_codec = audio_info
+        .map(|a| format!("{:?}", a.codec))
+        .unwrap_or_else(|| "none".into());
+    info!(
+        host = %host.host_name,
+        title = %metadata.title,
+        width = metadata.client_width,
+        height = metadata.client_height,
+        audio = %audio_codec,
+        "attached to remote window"
+    );
+
     let expected_streams = if audio_info.is_some() { 2 } else { 1 };
     let mut video_recv: Option<RecvStream> = None;
     let mut audio_recv: Option<RecvStream> = None;

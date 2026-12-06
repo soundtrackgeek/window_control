@@ -144,9 +144,25 @@ impl WindowCapturer {
             })
             .context("spawn capture thread")?;
 
-        init_rx
-            .recv()
-            .map_err(|_| anyhow!("capture thread exited during initialization"))??;
+        match init_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                stop.store(true, Ordering::SeqCst);
+                let _ = thread.join();
+                return Err(err);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                stop.store(true, Ordering::SeqCst);
+                return Err(anyhow!(
+                    "timed out waiting 5s for window capture initialization (HWND 0x{hwnd_raw:x})"
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                stop.store(true, Ordering::SeqCst);
+                let _ = thread.join();
+                return Err(anyhow!("capture thread exited during initialization"));
+            }
+        }
 
         Ok(Self {
             slot,

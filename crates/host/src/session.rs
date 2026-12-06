@@ -363,8 +363,26 @@ async fn start_window_stream(
         get_window_metadata(hwnd, true)
     })
     .await??;
+    debug!(
+        hwnd = format_args!("0x{hwnd_raw:x}"),
+        pid = metadata.pid,
+        width = metadata.client_width,
+        height = metadata.client_height,
+        title = %metadata.title,
+        "acquired remote window metadata"
+    );
 
-    let mut capturer = WindowCapturer::start(hwnd_raw, capture_mode, config.fps)?;
+    let max_fps = config.fps;
+    let mut capturer = tokio::task::spawn_blocking(move || {
+        WindowCapturer::start(hwnd_raw, capture_mode, max_fps)
+    })
+    .await??;
+    debug!(
+        hwnd = format_args!("0x{hwnd_raw:x}"),
+        ?capture_mode,
+        fps = max_fps,
+        "window capturer initialized"
+    );
 
     let audio_stop = Arc::new(AtomicBool::new(false));
     let mut audio_capturer: Option<ProcessAudioCapturer> = None;
@@ -402,6 +420,11 @@ async fn start_window_stream(
         metadata: metadata.clone(),
         audio: audio_info,
     })?;
+    debug!(
+        hwnd = format_args!("0x{hwnd_raw:x}"),
+        has_audio = audio_info.is_some(),
+        "sent Attached control event"
+    );
 
     let mut video_send = conn.open_uni().await.context("open video uni-stream")?;
     write_stream_kind(&mut video_send, STREAM_KIND_VIDEO)
@@ -417,6 +440,11 @@ async fn start_window_stream(
     } else {
         None
     };
+    debug!(
+        hwnd = format_args!("0x{hwnd_raw:x}"),
+        has_audio = audio_stream_and_rx.is_some(),
+        "opened host media uni-streams"
+    );
 
     let stop = Arc::new(AtomicBool::new(false));
     let force_keyframe = Arc::new(AtomicBool::new(true));

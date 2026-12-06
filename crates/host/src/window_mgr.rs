@@ -23,9 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, EnumWindows, GCLP_HICON, GCLP_HICONSM, GW_OWNER, GWL_EXSTYLE, GetClassLongPtrW,
     GetClientRect, GetIconInfo, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO,
-    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos, ShowWindow, WM_CLOSE, WM_GETICON,
-    WS_EX_TOOLWINDOW,
+    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageTimeoutW,
+    SetWindowPos, ShowWindowAsync, WM_CLOSE, WM_GETICON, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -192,7 +192,7 @@ pub fn find_window_for_exe(exe_path: &str) -> Option<HWND> {
 
 pub fn ensure_restored(hwnd: HWND) {
     if unsafe { IsIconic(hwnd) }.as_bool() {
-        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+        let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
         thread::sleep(Duration::from_millis(120));
     }
 }
@@ -337,7 +337,7 @@ pub fn resize_client_area(hwnd: HWND, target_w: u32, target_h: u32) -> Result<()
             0,
             clamped_w + nc_w.max(0),
             clamped_h + nc_h.max(0),
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         )
     }
     .context("SetWindowPos resize")?;

@@ -5,7 +5,6 @@ use std::time::Duration;
 use tracing::warn;
 use window_control_protocol::{InputEvent, MouseButton};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSE_EVENT_FLAGS,
@@ -14,9 +13,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
-    IsIconic, SW_RESTORE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursorPos,
-    SetForegroundWindow, SetWindowPos, ShowWindow,
+    GetForegroundWindow, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, SW_RESTORE, SWP_ASYNCWINDOWPOS,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursorPos, SetForegroundWindow, SetWindowPos,
+    ShowWindowAsync,
 };
 
 const XBUTTON1_DATA: u32 = 1;
@@ -72,8 +71,8 @@ impl InputInjector {
                 ny,
             } => {
                 if pressed && focus_window(hwnd) {
-                    // Brief settle so WebView2/Chromium activates before receiving button-down.
-                    thread::sleep(Duration::from_millis(5));
+                    // Brief settle so WebView2/Chromium activates and async Z-order settles before button-down.
+                    thread::sleep(Duration::from_millis(15));
                 }
                 if move_cursor_to_client(hwnd, nx, ny) {
                     let (flags, data) = match (button, pressed) {
@@ -163,61 +162,19 @@ pub fn focus_window(hwnd: HWND) -> bool {
         return false;
     }
     if unsafe { IsIconic(hwnd) }.as_bool() {
-        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+        let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
     }
     let fg = unsafe { GetForegroundWindow() };
     if fg == hwnd {
         return false;
     }
 
-    let cur_tid = unsafe { GetCurrentThreadId() };
-    let fg_tid = if !fg.0.is_null() {
-        unsafe { GetWindowThreadProcessId(fg, None) }
-    } else {
-        0
-    };
-    let target_tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
-
-    let attached_fg = fg_tid != 0
-        && fg_tid != cur_tid
-        && unsafe { AttachThreadInput(cur_tid, fg_tid, true) }.as_bool();
-    let attached_target = target_tid != 0
-        && target_tid != cur_tid
-        && target_tid != fg_tid
-        && unsafe { AttachThreadInput(cur_tid, target_tid, true) }.as_bool();
-
-    // Lift above covering windows (e.g. terminals or browsers) without staying pinned on top.
-    let _ = unsafe {
-        SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        )
-    };
-    let _ = unsafe {
-        SetWindowPos(
-            hwnd,
-            Some(HWND_NOTOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        )
-    };
+    // Lift above covering windows asynchronously without staying pinned on top,
+    // avoiding AttachThreadInput / synchronous SetWindowPos deadlocks on non-UI threads.
+    let async_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS;
+    let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, async_flags) };
+    let _ = unsafe { SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, async_flags) };
     let _ = unsafe { SetForegroundWindow(hwnd) };
-    let _ = unsafe { BringWindowToTop(hwnd) };
-
-    if attached_target {
-        let _ = unsafe { AttachThreadInput(cur_tid, target_tid, false) };
-    }
-    if attached_fg {
-        let _ = unsafe { AttachThreadInput(cur_tid, fg_tid, false) };
-    }
     true
 }
 

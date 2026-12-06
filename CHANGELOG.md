@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-06
+
+### Fixed
+
+- Fixed a Win32 deadlock in `focus_window` caused by calling `AttachThreadInput` and synchronous `SetWindowPos` / `ShowWindow` / `BringWindowToTop` from a message-pump-less Tokio blocking thread when attaching to an already-running background window (such as Aurora with child WebView2 threads).
+- Switched window restore, focus lifting, and remote resize calls in `input.rs` and `window_mgr.rs` to non-blocking `ShowWindowAsync` and `SetWindowPos(..., SWP_ASYNCWINDOWPOS)`, with a 15 ms settle delay before injected mouse clicks.
+- Bounded `WindowCapturer::start` initialization wait to 5 seconds instead of blocking indefinitely, ran capture initialization inside `spawn_blocking`, and added step-by-step attach diagnostics on both host and client.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added
