@@ -4,9 +4,11 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+use window_control_audio::{AudioDecoder, AudioPlayer, SAMPLES_PER_FRAME};
 use window_control_protocol::{
-    AppEntry, ControlEvent, ControlRequest, DEFAULT_PORT, InputEvent, PROTOCOL_VERSION,
-    WindowEntry, WindowMetadata, build_client_config, read_json_message, read_video_frame,
+    AppEntry, AudioStreamInfo, ControlEvent, ControlRequest, DEFAULT_PORT, InputEvent,
+    PROTOCOL_VERSION, STREAM_KIND_AUDIO, STREAM_KIND_VIDEO, WindowEntry, WindowMetadata,
+    build_client_config, read_audio_frame, read_json_message, read_stream_kind, read_video_frame,
     write_json_message,
 };
 use window_control_video::{DecodedFrame, MfH264Decoder};
@@ -169,17 +171,41 @@ pub async fn attach_and_start_session(
     proxy: EventLoopProxy<ViewerEvent>,
 ) -> Result<ActiveViewerSession> {
     write_json_message(&mut host.ctrl_send, &request).await?;
-    let metadata = match read_json_message::<_, ControlEvent>(&mut host.ctrl_recv).await? {
-        ControlEvent::Attached { metadata } => metadata,
-        ControlEvent::Error { message } => bail!("host failed to attach: {message}"),
-        other => bail!("unexpected response while attaching: {other:?}"),
-    };
+    let (metadata, audio_info) =
+        match read_json_message::<_, ControlEvent>(&mut host.ctrl_recv).await? {
+            ControlEvent::Attached { metadata, audio } => (metadata, audio),
+            ControlEvent::Error { message } => bail!("host failed to attach: {message}"),
+            other => bail!("unexpected response while attaching: {other:?}"),
+        };
 
-    let video_recv = host
-        .conn
-        .accept_uni()
-        .await
-        .context("accept video stream from host")?;
+    let expected_streams = if audio_info.is_some() { 2 } else { 1 };
+    let mut video_recv: Option<RecvStream> = None;
+    let mut audio_recv: Option<RecvStream> = None;
+    for _ in 0..expected_streams {
+        let mut stream = host
+            .conn
+            .accept_uni()
+            .await
+            .context("accept media stream from host")?;
+        match read_stream_kind(&mut stream)
+            .await
+            .context("read incoming stream kind")?
+        {
+            STREAM_KIND_VIDEO => {
+                if video_recv.replace(stream).is_some() {
+                    bail!("host opened duplicate video stream");
+                }
+            }
+            STREAM_KIND_AUDIO => {
+                if audio_recv.replace(stream).is_some() {
+                    bail!("host opened duplicate audio stream");
+                }
+            }
+            other => bail!("unknown incoming stream kind: {other}"),
+        }
+    }
+    let video_recv = video_recv.context("host did not open video stream")?;
+
     let input_send = host
         .conn
         .open_uni()
@@ -195,6 +221,9 @@ pub async fn attach_and_start_session(
         cmd_tx.clone(),
         proxy.clone(),
     );
+    if let (Some(audio_stream), Some(info)) = (audio_recv, audio_info) {
+        spawn_audio_pipeline(audio_stream, info);
+    }
     spawn_control_reader(host.ctrl_recv, proxy);
     spawn_command_writer(host.endpoint, host.conn, host.ctrl_send, input_send, cmd_rx);
 
@@ -256,6 +285,67 @@ fn spawn_video_pipeline(
             }
         })
         .expect("spawn video decode thread");
+}
+
+fn spawn_audio_pipeline(mut audio_recv: RecvStream, info: AudioStreamInfo) {
+    let (pkt_tx, pkt_rx) = std::sync::mpsc::sync_channel::<(bool, Vec<u8>)>(32);
+
+    tokio::spawn(async move {
+        while let Ok((hdr, payload)) = read_audio_frame(&mut audio_recv).await {
+            match pkt_tx.try_send((hdr.is_silence(), payload)) {
+                Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+            }
+        }
+        debug!("audio stream receiver exited");
+    });
+
+    if let Err(err) = std::thread::Builder::new()
+        .name("wc-audio-play".into())
+        .spawn(move || {
+            let mut decoder = match AudioDecoder::new(&info) {
+                Ok(d) => d,
+                Err(err) => {
+                    warn!(?err, "failed to create client audio decoder; audio disabled");
+                    while pkt_rx.recv().is_ok() {}
+                    return;
+                }
+            };
+            let mut player = match AudioPlayer::open_default() {
+                Ok(p) => p,
+                Err(err) => {
+                    warn!(
+                        ?err,
+                        "failed to open client audio output device; continuing video-only"
+                    );
+                    while pkt_rx.recv().is_ok() {}
+                    return;
+                }
+            };
+
+            let mut pcm = Vec::with_capacity(SAMPLES_PER_FRAME);
+            while let Ok((is_silence, payload)) = pkt_rx.recv() {
+                if is_silence || payload.is_empty() {
+                    decoder.decode_silence(&mut pcm);
+                } else if let Err(err) = decoder.decode_frame(&payload, &mut pcm) {
+                    warn!(?err, "audio frame decode failed; applying PLC");
+                    if decoder.decode_plc(&mut pcm).is_err() {
+                        decoder.decode_silence(&mut pcm);
+                    }
+                }
+                player.push_48k_stereo(&pcm);
+            }
+            let stats = player.stats();
+            debug!(
+                frames = stats.frames_written,
+                dropped = stats.dropped_samples,
+                underruns = stats.underruns,
+                "audio playback thread exited"
+            );
+        })
+    {
+        warn!(?err, "failed to spawn audio playback thread");
+    }
 }
 
 fn spawn_control_reader(mut ctrl_recv: RecvStream, proxy: EventLoopProxy<ViewerEvent>) {

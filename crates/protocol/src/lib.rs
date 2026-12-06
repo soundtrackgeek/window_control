@@ -5,13 +5,15 @@ pub mod messages;
 pub mod tls;
 
 pub use framing::{
-    MAX_JSON_FRAME_BYTES, MAX_VIDEO_FRAME_BYTES, read_json_message, read_video_frame,
-    write_json_message, write_video_frame,
+    MAX_AUDIO_FRAME_BYTES, MAX_JSON_FRAME_BYTES, MAX_VIDEO_FRAME_BYTES, read_audio_frame,
+    read_json_message, read_stream_kind, read_video_frame, write_audio_frame, write_json_message,
+    write_stream_kind, write_video_frame,
 };
 pub use messages::{
-    ALPN, AppEntry, ControlEvent, ControlRequest, DEFAULT_PORT, InputEvent, MouseButton,
-    PROTOCOL_VERSION, VIDEO_FLAG_KEYFRAME, VideoFrameHeader, WindowEntry, WindowIcon,
-    WindowMetadata,
+    ALPN, AUDIO_CHANNELS, AUDIO_FLAG_SILENCE, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE, AppEntry,
+    AudioCodec, AudioConfig, AudioFrameHeader, AudioStreamInfo, ControlEvent, ControlRequest,
+    DEFAULT_PORT, InputEvent, MouseButton, PROTOCOL_VERSION, STREAM_KIND_AUDIO, STREAM_KIND_VIDEO,
+    VIDEO_FLAG_KEYFRAME, VideoFrameHeader, WindowEntry, WindowIcon, WindowMetadata,
 };
 pub use tls::{
     build_client_config, build_server_config, cert_fingerprint_sha256, install_crypto_provider,

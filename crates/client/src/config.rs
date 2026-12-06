@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use window_control_protocol::DEFAULT_PORT;
+use window_control_protocol::{AudioCodec, DEFAULT_PORT};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientConfig {
@@ -12,10 +12,22 @@ pub struct ClientConfig {
     pub cert_fingerprint: Option<String>,
     #[serde(default = "default_true")]
     pub trust_on_first_use: bool,
+    #[serde(default = "default_true")]
+    pub audio_enabled: bool,
+    #[serde(default)]
+    pub audio_codec: AudioCodec,
+    #[serde(default = "default_audio_bitrate_kbps")]
+    pub audio_bitrate_kbps: u32,
+    #[serde(default = "default_true")]
+    pub mute_host_during_stream: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_audio_bitrate_kbps() -> u32 {
+    256
 }
 
 impl Default for ClientConfig {
@@ -25,6 +37,10 @@ impl Default for ClientConfig {
             auth_token: String::new(),
             cert_fingerprint: None,
             trust_on_first_use: true,
+            audio_enabled: true,
+            audio_codec: AudioCodec::Opus,
+            audio_bitrate_kbps: 256,
+            mute_host_during_stream: true,
         }
     }
 }
@@ -57,5 +73,25 @@ impl ClientConfig {
         fs::write(path, body)
             .with_context(|| format!("write client config {}", path.display()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_config_01x_compat_without_audio_fields() {
+        let old_toml = r#"
+host = "jorncomputer:7842"
+auth_token = "0123456789abcdef0123456789abcdef"
+cert_fingerprint = "aa:bb"
+trust_on_first_use = true
+"#;
+        let parsed: ClientConfig = toml::from_str(old_toml).expect("parse 0.1.x client.toml");
+        assert!(parsed.audio_enabled);
+        assert_eq!(parsed.audio_codec, AudioCodec::Opus);
+        assert_eq!(parsed.audio_bitrate_kbps, 256);
+        assert!(parsed.mute_host_during_stream);
     }
 }

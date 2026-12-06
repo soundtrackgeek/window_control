@@ -8,9 +8,10 @@ use window_control_host::config::HostConfig;
 use window_control_host::session::run_server;
 use window_control_host::window_mgr::enable_per_monitor_dpi_awareness;
 use window_control_protocol::{
-    ControlEvent, ControlRequest, InputEvent, MouseButton, PROTOCOL_VERSION, build_client_config,
+    AudioCodec, AudioConfig, ControlEvent, ControlRequest, InputEvent, MouseButton,
+    PROTOCOL_VERSION, STREAM_KIND_AUDIO, STREAM_KIND_VIDEO, build_client_config,
     build_server_config, install_crypto_provider, load_or_generate_host_cert, read_json_message,
-    read_video_frame, write_json_message,
+    read_stream_kind, read_video_frame, write_json_message,
 };
 use window_control_video::MfH264Decoder;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
@@ -246,22 +247,46 @@ async fn e2e_quic_wgc_h264_loopback() {
             hwnd: hwnd_u64,
             initial_width: None,
             initial_height: None,
+            audio: Some(AudioConfig {
+                enabled: true,
+                codec: AudioCodec::Opus,
+                bitrate_kbps: 256,
+                mute_host: false,
+            }),
         },
     )
     .await
     .expect("send AttachWindow");
 
-    let meta = match read_json_message::<_, ControlEvent>(&mut ctrl_recv)
+    let (meta, audio_info) = match read_json_message::<_, ControlEvent>(&mut ctrl_recv)
         .await
         .expect("read Attached")
     {
-        ControlEvent::Attached { metadata } => metadata,
+        ControlEvent::Attached { metadata, audio } => (metadata, audio),
         other => panic!("expected Attached, got {other:?}"),
     };
     assert_eq!(meta.title, TEST_TITLE);
     assert!(meta.client_width >= 200 && meta.client_height >= 150);
+    assert!(
+        audio_info.is_some(),
+        "expected host to negotiate per-app WASAPI audio stream"
+    );
 
-    let mut video_recv = conn.accept_uni().await.expect("accept video uni-stream");
+    let mut video_recv = None;
+    let mut audio_recv = None;
+    for _ in 0..2 {
+        let mut stream = conn.accept_uni().await.expect("accept media uni-stream");
+        match read_stream_kind(&mut stream)
+            .await
+            .expect("read stream kind")
+        {
+            STREAM_KIND_VIDEO => video_recv = Some(stream),
+            STREAM_KIND_AUDIO => audio_recv = Some(stream),
+            other => panic!("unexpected stream kind: {other}"),
+        }
+    }
+    let mut video_recv = video_recv.expect("video uni-stream opened");
+    assert!(audio_recv.is_some(), "audio uni-stream opened");
     let mut input_send = conn.open_uni().await.expect("open input uni-stream");
     for ev in [
         InputEvent::MouseMove { nx: 0.5, ny: 0.5 },

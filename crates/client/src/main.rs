@@ -3,7 +3,7 @@ mod connection;
 mod viewer;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use config::{ClientConfig, default_client_config_path};
 use connection::{
     ViewerEvent, attach_and_start_session, connect_and_auth, fetch_apps, fetch_windows,
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 use viewer::run_viewer;
-use window_control_protocol::{ControlRequest, install_crypto_provider};
+use window_control_protocol::{AudioCodec, AudioConfig, ControlRequest, install_crypto_provider};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -35,6 +35,21 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum AudioCodecArg {
+    Opus,
+    Pcm,
+}
+
+impl From<AudioCodecArg> for AudioCodec {
+    fn from(val: AudioCodecArg) -> Self {
+        match val {
+            AudioCodecArg::Opus => AudioCodec::Opus,
+            AudioCodecArg::Pcm => AudioCodec::Pcm16,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Open a configured app (or HWND with --hwnd) in a native local window.
@@ -48,6 +63,14 @@ enum Commands {
         height: Option<u32>,
         #[arg(long, help = "Also close the app window on the host when exiting")]
         close_remote_on_exit: bool,
+        #[arg(long, help = "Disable per-app audio streaming for this session")]
+        no_audio: bool,
+        #[arg(long, value_enum, help = "Audio codec to use (opus or pcm)")]
+        audio_codec: Option<AudioCodecArg>,
+        #[arg(long, help = "Opus audio bitrate in kbps (default 256)")]
+        audio_bitrate: Option<u32>,
+        #[arg(long, help = "Do not mute host speakers while streaming audio")]
+        keep_host_audio: bool,
     },
     /// List configured apps on the host.
     List,
@@ -98,6 +121,7 @@ fn main() -> Result<()> {
                 auth_token: token.clone(),
                 cert_fingerprint: pinned.clone(),
                 trust_on_first_use: true,
+                ..ClientConfig::default()
             };
             cfg.save(&cfg_path)?;
             println!(
@@ -157,20 +181,33 @@ fn main() -> Result<()> {
             width,
             height,
             close_remote_on_exit,
+            no_audio,
+            audio_codec,
+            audio_bitrate,
+            keep_host_audio,
         } => {
             let (host, token, fp) = resolve_connection_settings(&cli, &cfg_path)?;
+            let loaded = ClientConfig::load_if_exists(&cfg_path)?.unwrap_or_default();
+            let audio = AudioConfig {
+                enabled: loaded.audio_enabled && !*no_audio,
+                codec: audio_codec.map(Into::into).unwrap_or(loaded.audio_codec),
+                bitrate_kbps: audio_bitrate.unwrap_or(loaded.audio_bitrate_kbps),
+                mute_host: loaded.mute_host_during_stream && !*keep_host_audio,
+            };
             let request = if *hwnd {
                 let parsed = parse_hwnd(target)?;
                 ControlRequest::AttachWindow {
                     hwnd: parsed,
                     initial_width: *width,
                     initial_height: *height,
+                    audio: Some(audio),
                 }
             } else {
                 ControlRequest::AttachApp {
                     app_id: target.clone(),
                     initial_width: *width,
                     initial_height: *height,
+                    audio: Some(audio),
                 }
             };
 

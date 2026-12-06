@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use window_control_protocol::DEFAULT_PORT;
+use window_control_protocol::{AudioCodec, DEFAULT_PORT};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,8 +33,28 @@ pub struct HostConfig {
     pub key_path: PathBuf,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    #[serde(default = "default_audio_enabled")]
+    pub audio_enabled: bool,
+    #[serde(default)]
+    pub audio_codec: AudioCodec,
+    #[serde(default = "default_audio_bitrate_kbps")]
+    pub audio_bitrate_kbps: u32,
+    #[serde(default = "default_mute_host_during_stream")]
+    pub mute_host_during_stream: bool,
     #[serde(default)]
     pub apps: BTreeMap<String, ConfiguredApp>,
+}
+
+fn default_audio_enabled() -> bool {
+    true
+}
+
+fn default_audio_bitrate_kbps() -> u32 {
+    256
+}
+
+fn default_mute_host_during_stream() -> bool {
+    true
 }
 
 pub fn default_config_dir() -> PathBuf {
@@ -107,6 +127,10 @@ impl Default for HostConfig {
             key_path: dir.join("host-key.der"),
             fps: 60,
             bitrate_kbps: 12_000,
+            audio_enabled: true,
+            audio_codec: AudioCodec::Opus,
+            audio_bitrate_kbps: 256,
+            mute_host_during_stream: true,
             apps: default_apps(),
         }
     }
@@ -169,5 +193,22 @@ mod tests {
         assert_eq!(cfg, reloaded);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_config_01x_compat_without_audio_fields() {
+        let old_toml = r#"
+bind_addr = "0.0.0.0:7842"
+auth_token = "0123456789abcdef0123456789abcdef"
+cert_path = "host-cert.der"
+key_path = "host-key.der"
+fps = 60
+bitrate_kbps = 12000
+"#;
+        let parsed: HostConfig = toml::from_str(old_toml).expect("parse 0.1.x host.toml");
+        assert!(parsed.audio_enabled);
+        assert_eq!(parsed.audio_codec, AudioCodec::Opus);
+        assert_eq!(parsed.audio_bitrate_kbps, 256);
+        assert!(parsed.mute_host_during_stream);
     }
 }

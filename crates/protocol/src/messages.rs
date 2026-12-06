@@ -1,11 +1,70 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const ALPN: &[u8] = b"window-control/1";
 pub const DEFAULT_PORT: u16 = 7842;
 
+pub const STREAM_KIND_VIDEO: u8 = 1;
+pub const STREAM_KIND_AUDIO: u8 = 2;
+
 pub const VIDEO_FLAG_KEYFRAME: u32 = 1 << 0;
+
+pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
+pub const AUDIO_CHANNELS: u16 = 2;
+pub const AUDIO_FRAME_SAMPLES: u32 = 960;
+pub const AUDIO_FLAG_SILENCE: u32 = 1 << 0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioCodec {
+    #[default]
+    Opus,
+    Pcm16,
+}
+
+fn default_audio_enabled() -> bool {
+    true
+}
+
+fn default_audio_bitrate_kbps() -> u32 {
+    256
+}
+
+fn default_mute_host() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioConfig {
+    #[serde(default = "default_audio_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub codec: AudioCodec,
+    #[serde(default = "default_audio_bitrate_kbps")]
+    pub bitrate_kbps: u32,
+    #[serde(default = "default_mute_host")]
+    pub mute_host: bool,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            codec: AudioCodec::Opus,
+            bitrate_kbps: 256,
+            mute_host: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioStreamInfo {
+    pub codec: AudioCodec,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub frame_samples: u32,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppEntry {
@@ -72,11 +131,15 @@ pub enum ControlRequest {
         app_id: String,
         initial_width: Option<u32>,
         initial_height: Option<u32>,
+        #[serde(default)]
+        audio: Option<AudioConfig>,
     },
     AttachWindow {
         hwnd: u64,
         initial_width: Option<u32>,
         initial_height: Option<u32>,
+        #[serde(default)]
+        audio: Option<AudioConfig>,
     },
     Resize {
         width: u32,
@@ -106,6 +169,8 @@ pub enum ControlEvent {
     },
     Attached {
         metadata: WindowMetadata,
+        #[serde(default)]
+        audio: Option<AudioStreamInfo>,
     },
     MetadataUpdated {
         title: String,
@@ -199,6 +264,40 @@ impl VideoFrameHeader {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioFrameHeader {
+    pub seq: u64,
+    pub timestamp_us: u64,
+    pub flags: u32,
+    pub payload_len: u32,
+}
+
+impl AudioFrameHeader {
+    pub const SIZE: usize = 24;
+
+    pub fn is_silence(&self) -> bool {
+        (self.flags & AUDIO_FLAG_SILENCE) != 0
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..8].copy_from_slice(&self.seq.to_be_bytes());
+        out[8..16].copy_from_slice(&self.timestamp_us.to_be_bytes());
+        out[16..20].copy_from_slice(&self.flags.to_be_bytes());
+        out[20..24].copy_from_slice(&self.payload_len.to_be_bytes());
+        out
+    }
+
+    pub fn from_bytes(buf: [u8; Self::SIZE]) -> Self {
+        Self {
+            seq: u64::from_be_bytes(buf[0..8].try_into().expect("8 bytes")),
+            timestamp_us: u64::from_be_bytes(buf[8..16].try_into().expect("8 bytes")),
+            flags: u32::from_be_bytes(buf[16..20].try_into().expect("4 bytes")),
+            payload_len: u32::from_be_bytes(buf[20..24].try_into().expect("4 bytes")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +319,20 @@ mod tests {
     }
 
     #[test]
+    fn audio_frame_header_roundtrip() {
+        let header = AudioFrameHeader {
+            seq: 99,
+            timestamp_us: 2_000_000,
+            flags: AUDIO_FLAG_SILENCE,
+            payload_len: 0,
+        };
+        let bytes = header.to_bytes();
+        let decoded = AudioFrameHeader::from_bytes(bytes);
+        assert_eq!(decoded, header);
+        assert!(decoded.is_silence());
+    }
+
+    #[test]
     fn control_message_icon_roundtrip() {
         let event = ControlEvent::Attached {
             metadata: WindowMetadata {
@@ -234,9 +347,25 @@ mod tests {
                     rgba: vec![255, 0, 128, 255, 0, 255, 64, 255],
                 }),
             },
+            audio: Some(AudioStreamInfo {
+                codec: AudioCodec::Opus,
+                sample_rate: AUDIO_SAMPLE_RATE,
+                channels: AUDIO_CHANNELS,
+                frame_samples: AUDIO_FRAME_SAMPLES,
+            }),
         };
         let json = serde_json::to_string(&event).expect("serialize");
         let parsed: ControlEvent = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed, event);
+    }
+
+    #[test]
+    fn audio_config_serde_defaults() {
+        let cfg: AudioConfig = serde_json::from_str("{}").expect("empty json parses");
+        assert_eq!(cfg, AudioConfig::default());
+        assert!(cfg.enabled);
+        assert_eq!(cfg.codec, AudioCodec::Opus);
+        assert_eq!(cfg.bitrate_kbps, 256);
+        assert!(cfg.mute_host);
     }
 }

@@ -3,12 +3,13 @@ resolver = "2"
 members = [
     "crates/protocol",
     "crates/video",
+    "crates/audio",
     "crates/host",
     "crates/client",
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -18,11 +19,14 @@ anyhow = "1"
 base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
+cpal = "0.18.2"
 dirs = "6"
 hex = "0.4"
+mousiki = "0.2.1"
 quinn = "0.11"
 rand = "0.9"
 rcgen = "0.13"
+rtrb = "0.3.5"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
@@ -35,6 +39,7 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 windows = "0.61.3"
+windows-core = "0.61.2"
 winit = "0.30"
 
 [profile.dev]

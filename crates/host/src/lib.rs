@@ -1,3 +1,5 @@
+pub mod audio_capture;
+pub mod audio_mute;
 pub mod capture;
 pub mod config;
 pub mod input;

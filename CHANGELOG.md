@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-06
+
+### Added
+
+- Added `crates/audio` (`window-control-audio`) with pure-Rust Opus (`mousiki`, Music signal mode, default 256 kbps) and lossless 16-bit PCM (`Pcm16`) codecs, silence detection & PLC support, stateful `StereoResampler` + channel mixing, lock-free `rtrb` jitter buffer with prebuffering/overflow catch-up/underrun ramping, and `cpal` playback.
+- Added host WASAPI Process Loopback capture (`crates/host/src/audio_capture.rs`) using `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` + `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE` bound to the attached window's PID, with automatic fallback to video-only if loopback initialization fails.
+- Added `AudioMuteManager` / `AudioMuteGuard` (`crates/host/src/audio_mute.rs`) to mute active physical render endpoints (`IAudioEndpointVolume`) on the host while streaming app audio (tracking only previously unmuted endpoints) and restore them on session close or `Ctrl+C`.
+- Added per-session client CLI options on `window-control open` (`--no-audio`, `--audio-codec <opus|pcm>`, `--audio-bitrate <kbps>`, `--keep-host-audio`) and backwards-compatible `#[serde(default)]` audio settings on both `HostConfig` and `ClientConfig`.
+- Added unit tests for `AudioFrameHeader` / stream-kind framing, Opus & PCM16 roundtrips, `StereoResampler`, `AudioJitterBuffer`, `0.1.x` config backwards compatibility, and live `wasapi_process_loopback_activates_for_current_pid` activation, plus updated `e2e_quic_wgc_h264_loopback` to negotiate and receive both video and audio streams.
+
+### Changed
+
+- Bumped workspace crate versions to `0.2.0` and wire `PROTOCOL_VERSION` from `1` to `2` with `STREAM_KIND_VIDEO`/`STREAM_KIND_AUDIO` unidirectional stream multiplexing, `AudioConfig`, `AudioStreamInfo`, and 24-byte binary `AudioFrameHeader` framing.
+
 ## [0.1.1] - 2026-12-06
 
 ### Fixed

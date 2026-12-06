@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
+use window_control_host::audio_mute::AudioMuteManager;
 use window_control_host::config::{HostConfig, default_host_config_path};
-use window_control_host::session::run_server;
+use window_control_host::session::run_server_with_mute;
 use window_control_host::window_mgr::{enable_per_monitor_dpi_awareness, list_windows};
 use window_control_protocol::{
     DEFAULT_PORT, build_server_config, install_crypto_provider, load_or_generate_host_cert,
@@ -83,7 +84,16 @@ async fn main() -> Result<()> {
                 auth_token = %cfg.auth_token,
                 "window-control-host listening"
             );
-            run_server(endpoint, Arc::new(cfg)).await?;
+            let audio_mute = AudioMuteManager::new();
+            let server_res = tokio::select! {
+                res = run_server_with_mute(endpoint, Arc::clone(&audio_mute), Arc::new(cfg)) => res,
+                _ = tokio::signal::ctrl_c() => {
+                    info!("Ctrl+C received, shutting down and restoring host audio");
+                    Ok(())
+                }
+            };
+            audio_mute.restore_all();
+            server_res?;
         }
         Commands::InitConfig { config, force } => {
             let cfg_path = config.unwrap_or_else(default_host_config_path);

@@ -21,6 +21,7 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 winit.workspace = true
+window-control-audio = { path = "../audio" }
 window-control-protocol = { path = "../protocol" }
 window-control-video = { path = "../video" }
 

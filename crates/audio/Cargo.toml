@@ -1,0 +1,13 @@
+[package]
+name = "window-control-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cpal.workspace = true
+mousiki.workspace = true
+rtrb.workspace = true
+tracing.workspace = true
+window-control-protocol = { path = "../protocol" }
