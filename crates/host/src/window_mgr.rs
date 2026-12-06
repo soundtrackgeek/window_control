@@ -1,0 +1,563 @@
+use crate::config::{CaptureMode, ConfiguredApp};
+use anyhow::{Context, Result, anyhow, bail};
+use std::path::Path;
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+use tracing::debug;
+use window_control_protocol::{WindowEntry, WindowIcon, WindowMetadata};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, DIB_RGB_COLORS, DeleteObject,
+    GetDC, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ, ReleaseDC,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Shell::ExtractIconExW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, EnumWindows, GCLP_HICON, GCLP_HICONSM, GW_OWNER, GWL_EXSTYLE, GetClassLongPtrW,
+    GetClientRect, GetIconInfo, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO,
+    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos, ShowWindow, WM_CLOSE, WM_GETICON,
+    WS_EX_TOOLWINDOW,
+};
+use windows::core::{BOOL, PWSTR};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub fn enable_per_monitor_dpi_awareness() {
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+pub fn hwnd_from_u64(raw: u64) -> HWND {
+    HWND(raw as usize as *mut std::ffi::c_void)
+}
+
+pub fn hwnd_to_u64(hwnd: HWND) -> u64 {
+    hwnd.0 as usize as u64
+}
+
+pub fn is_window_valid(hwnd: HWND) -> bool {
+    !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)) }.as_bool()
+}
+
+pub fn normalize_exe_path(path: &str) -> String {
+    path.trim().replace('/', "\\").to_ascii_lowercase()
+}
+
+pub fn get_window_title(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len as usize) + 2];
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..copied.max(0) as usize])
+}
+
+pub fn get_window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
+}
+
+pub fn get_process_exe(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return String::new();
+    };
+    let mut buf = vec![0u16; 1024];
+    let mut size = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+    };
+    let _ = unsafe { CloseHandle(handle) };
+    if ok.is_ok() {
+        String::from_utf16_lossy(&buf[..size as usize])
+    } else {
+        String::new()
+    }
+}
+
+pub fn get_client_rect_screen(hwnd: HWND) -> Option<(i32, i32, u32, u32)> {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut client) }.ok()?;
+    let w = (client.right - client.left).max(0) as u32;
+    let h = (client.bottom - client.top).max(0) as u32;
+    let mut origin = POINT { x: 0, y: 0 };
+    if !unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
+        return None;
+    }
+    Some((origin.x, origin.y, w, h))
+}
+
+struct EnumWindowsState {
+    entries: Vec<(HWND, WindowEntry)>,
+}
+
+unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = unsafe { &mut *(lparam.0 as *mut EnumWindowsState) };
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return BOOL(1);
+    }
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return BOOL(1);
+    }
+    let title = get_window_title(hwnd);
+    if title.trim().is_empty() {
+        return BOOL(1);
+    }
+    let minimized = unsafe { IsIconic(hwnd) }.as_bool();
+    let (_, _, width, height) = get_client_rect_screen(hwnd).unwrap_or((0, 0, 0, 0));
+    if !minimized && (width < 64 || height < 64) {
+        return BOOL(1);
+    }
+    let pid = get_window_pid(hwnd);
+    let exe = get_process_exe(pid);
+    if exe.is_empty() {
+        return BOOL(1);
+    }
+    state.entries.push((
+        hwnd,
+        WindowEntry {
+            hwnd: hwnd_to_u64(hwnd),
+            pid,
+            title,
+            exe,
+            width,
+            height,
+            minimized,
+        },
+    ));
+    BOOL(1)
+}
+
+pub fn list_windows() -> Vec<WindowEntry> {
+    let mut state = EnumWindowsState {
+        entries: Vec::new(),
+    };
+    let _ = unsafe {
+        EnumWindows(
+            Some(enum_windows_cb),
+            LPARAM(&mut state as *mut EnumWindowsState as isize),
+        )
+    };
+    state.entries.into_iter().map(|(_, entry)| entry).collect()
+}
+
+pub fn find_window_for_exe(exe_path: &str) -> Option<HWND> {
+    let target = normalize_exe_path(exe_path);
+    let mut state = EnumWindowsState {
+        entries: Vec::new(),
+    };
+    let _ = unsafe {
+        EnumWindows(
+            Some(enum_windows_cb),
+            LPARAM(&mut state as *mut EnumWindowsState as isize),
+        )
+    };
+
+    state
+        .entries
+        .into_iter()
+        .filter(|(_, entry)| normalize_exe_path(&entry.exe) == target)
+        .max_by_key(|(hwnd, entry)| {
+            let unowned = unsafe { GetWindow(*hwnd, GW_OWNER) }.is_err();
+            let area = (entry.width as u64) * (entry.height as u64);
+            let non_min = u8::from(!entry.minimized);
+            (u8::from(unowned), non_min, area)
+        })
+        .map(|(hwnd, _)| hwnd)
+}
+
+pub fn ensure_restored(hwnd: HWND) {
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+        thread::sleep(Duration::from_millis(120));
+    }
+}
+
+pub fn attach_or_launch_app(app: &ConfiguredApp) -> Result<HWND> {
+    if let Some(hwnd) = find_window_for_exe(&app.exe) {
+        debug!(app = %app.name, hwnd = hwnd_to_u64(hwnd), "attaching to already running window");
+        ensure_restored(hwnd);
+        return Ok(hwnd);
+    }
+
+    let exe_path = Path::new(&app.exe);
+    if !exe_path.is_file() {
+        bail!(
+            "executable for '{}' not found at {}",
+            app.name,
+            app.exe
+        );
+    }
+
+    let mut cmd = Command::new(exe_path);
+    if !app.args.is_empty() {
+        cmd.args(&app.args);
+    }
+    if let Some(wd) = &app.working_dir {
+        cmd.current_dir(wd);
+    } else if let Some(parent) = exe_path.parent() {
+        cmd.current_dir(parent);
+    }
+
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("launch '{}' ({})", app.name, app.exe))?;
+    debug!(app = %app.name, pid = child.id(), "launched app, waiting for window");
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        if let Some(hwnd) = find_window_for_exe(&app.exe) {
+            ensure_restored(hwnd);
+            if let Some((_, _, w, h)) = get_client_rect_screen(hwnd)
+                && w >= 64
+                && h >= 64
+            {
+                return Ok(hwnd);
+            }
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+
+    Err(anyhow!(
+        "timed out waiting for '{}' ({}) to show a window",
+        app.name,
+        app.exe
+    ))
+}
+
+pub fn compute_client_crop(
+    hwnd: HWND,
+    tex_w: u32,
+    tex_h: u32,
+    mode: CaptureMode,
+) -> CropRect {
+    if mode == CaptureMode::Window || tex_w == 0 || tex_h == 0 {
+        return CropRect {
+            x: 0,
+            y: 0,
+            width: tex_w,
+            height: tex_h,
+        };
+    }
+
+    let mut dwm_rect = RECT::default();
+    let dwm_ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut dwm_rect as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    }
+    .is_ok();
+    if !dwm_ok && unsafe { GetWindowRect(hwnd, &mut dwm_rect) }.is_err() {
+        return CropRect {
+            x: 0,
+            y: 0,
+            width: tex_w,
+            height: tex_h,
+        };
+    }
+
+    let Some((cx, cy, cw, ch)) = get_client_rect_screen(hwnd) else {
+        return CropRect {
+            x: 0,
+            y: 0,
+            width: tex_w,
+            height: tex_h,
+        };
+    };
+
+    let left = (cx - dwm_rect.left).max(0) as u32;
+    let top = (cy - dwm_rect.top).max(0) as u32;
+    let width = cw.min(tex_w.saturating_sub(left));
+    let height = ch.min(tex_h.saturating_sub(top));
+    if width < 16 || height < 16 {
+        return CropRect {
+            x: 0,
+            y: 0,
+            width: tex_w,
+            height: tex_h,
+        };
+    }
+
+    CropRect {
+        x: left,
+        y: top,
+        width,
+        height,
+    }
+}
+
+pub fn resize_client_area(hwnd: HWND, target_w: u32, target_h: u32) -> Result<()> {
+    if !is_window_valid(hwnd) {
+        bail!("cannot resize closed window");
+    }
+    ensure_restored(hwnd);
+    let clamped_w = target_w.max(64) as i32;
+    let clamped_h = target_h.max(64) as i32;
+
+    let mut win_rect = RECT::default();
+    let mut client_rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut win_rect) }.context("GetWindowRect")?;
+    unsafe { GetClientRect(hwnd, &mut client_rect) }.context("GetClientRect")?;
+
+    let nc_w = (win_rect.right - win_rect.left) - (client_rect.right - client_rect.left);
+    let nc_h = (win_rect.bottom - win_rect.top) - (client_rect.bottom - client_rect.top);
+
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            clamped_w + nc_w.max(0),
+            clamped_h + nc_h.max(0),
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    }
+    .context("SetWindowPos resize")?;
+    Ok(())
+}
+
+pub fn close_window(hwnd: HWND) {
+    if is_window_valid(hwnd) {
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+pub fn get_window_metadata(hwnd: HWND, include_icon: bool) -> Result<WindowMetadata> {
+    if !is_window_valid(hwnd) {
+        bail!("window no longer exists");
+    }
+    let pid = get_window_pid(hwnd);
+    let title = get_window_title(hwnd);
+    let exe = get_process_exe(pid);
+    let (_, _, client_width, client_height) = get_client_rect_screen(hwnd).unwrap_or((0, 0, 0, 0));
+    let icon = if include_icon {
+        extract_window_icon(hwnd, &exe)
+    } else {
+        None
+    };
+
+    Ok(WindowMetadata {
+        hwnd: hwnd_to_u64(hwnd),
+        pid,
+        title,
+        client_width,
+        client_height,
+        icon,
+    })
+}
+
+pub fn extract_window_icon(hwnd: HWND, exe_path: &str) -> Option<WindowIcon> {
+    let mut borrowed_hicon: Option<HICON> = None;
+
+    for icon_type in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
+        let mut result = 0usize;
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                WPARAM(icon_type as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                150,
+                Some(&mut result),
+            )
+        };
+        if sent.0 != 0 && result != 0 {
+            borrowed_hicon = Some(HICON(result as *mut std::ffi::c_void));
+            break;
+        }
+    }
+
+    if borrowed_hicon.is_none() {
+        for idx in [GCLP_HICON, GCLP_HICONSM] {
+            let ptr = unsafe { GetClassLongPtrW(hwnd, idx) };
+            if ptr != 0 {
+                borrowed_hicon = Some(HICON(ptr as *mut std::ffi::c_void));
+                break;
+            }
+        }
+    }
+
+    if let Some(hicon) = borrowed_hicon
+        && let Some(icon) = hicon_to_rgba(hicon)
+    {
+        return Some(icon);
+    }
+
+    if !exe_path.is_empty() {
+        let wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut large = HICON::default();
+        let count = unsafe {
+            ExtractIconExW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                0,
+                Some(&mut large),
+                None,
+                1,
+            )
+        };
+        if count > 0 && !large.0.is_null() {
+            let icon = hicon_to_rgba(large);
+            let _ = unsafe { DestroyIcon(large) };
+            return icon;
+        }
+    }
+
+    None
+}
+
+fn hicon_to_rgba(hicon: HICON) -> Option<WindowIcon> {
+    let mut info = ICONINFO::default();
+    unsafe { GetIconInfo(hicon, &mut info) }.ok()?;
+    let result = read_icon_bitmaps(&info);
+    if !info.hbmColor.0.is_null() {
+        let _ = unsafe { DeleteObject(HGDIOBJ(info.hbmColor.0)) };
+    }
+    if !info.hbmMask.0.is_null() {
+        let _ = unsafe { DeleteObject(HGDIOBJ(info.hbmMask.0)) };
+    }
+    result
+}
+
+fn read_icon_bitmaps(info: &ICONINFO) -> Option<WindowIcon> {
+    if info.hbmColor.0.is_null() {
+        return None;
+    }
+
+    let mut bmp = BITMAP::default();
+    let got = unsafe {
+        GetObjectW(
+            HGDIOBJ(info.hbmColor.0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&mut bmp as *mut BITMAP).cast()),
+        )
+    };
+    if got == 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
+        return None;
+    }
+    let w = bmp.bmWidth as u32;
+    let h = bmp.bmHeight as u32;
+
+    let hdc = unsafe { GetDC(None) };
+    if hdc.0.is_null() {
+        return None;
+    }
+
+    let color_bytes = read_bitmap_bgra(hdc, info.hbmColor, w, h);
+    let mask_bytes = if !info.hbmMask.0.is_null() {
+        read_bitmap_bgra(hdc, info.hbmMask, w, h)
+    } else {
+        None
+    };
+    unsafe { ReleaseDC(None, hdc) };
+
+    let mut bgra = color_bytes?;
+    let all_zero_alpha = bgra.chunks_exact(4).all(|px| px[3] == 0);
+    if all_zero_alpha {
+        if let Some(mask) = mask_bytes {
+            for (px, m) in bgra.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+                // Mask pixels are white (255) where transparent and black (0) where opaque.
+                px[3] = if m[0] > 127 { 0 } else { 255 };
+            }
+        } else {
+            for px in bgra.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        }
+    }
+
+    let mut rgba = vec![0u8; bgra.len()];
+    for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = src[3];
+    }
+
+    if w > 64 || h > 64 {
+        let target_w = 32u32;
+        let target_h = 32u32;
+        let mut scaled = vec![0u8; (target_w * target_h * 4) as usize];
+        for dy in 0..target_h {
+            let sy = dy * h / target_h;
+            for dx in 0..target_w {
+                let sx = dx * w / target_w;
+                let si = ((sy * w + sx) * 4) as usize;
+                let di = ((dy * target_w + dx) * 4) as usize;
+                scaled[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+            }
+        }
+        return Some(WindowIcon {
+            width: target_w,
+            height: target_h,
+            rgba: scaled,
+        });
+    }
+
+    Some(WindowIcon {
+        width: w,
+        height: h,
+        rgba,
+    })
+}
+
+fn read_bitmap_bgra(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    hbm: HBITMAP,
+    w: u32,
+    h: u32,
+) -> Option<Vec<u8>> {
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32), // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+    let lines = unsafe {
+        GetDIBits(
+            hdc,
+            hbm,
+            0,
+            h,
+            Some(pixels.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    if lines == 0 { None } else { Some(pixels) }
+}

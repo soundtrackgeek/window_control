@@ -1,0 +1,171 @@
+# window_control
+
+Stream and control a single Windows application window from one Windows PC (`JornComputer`) to another (`Keiya`) over your LAN or Tailscale using QUIC, `Windows.Graphics.Capture`, and hardware/Media Foundation H.264.
+
+Instead of pulling over your entire desktop with RDP or locking your active console session, `window-control` attaches directly to a live window (or launches the app if it isn't running yet) and renders just that window locally with native title, icon, resizing, and input forwarding.
+
+---
+
+## Milestone 1 Features (Current)
+
+- **QUIC Transport & Pinned TLS:** Built on `quinn` + `rustls` (TLS 1.3). First run generates a self-signed host certificate and 32-char auth token; clients verify the host's SHA-256 certificate fingerprint (with optional Trust-On-First-Use pairing).
+- **Single-Window Capture (`Windows.Graphics.Capture` + `PrintWindow` fallback):** Captures just the target window (`CreateForWindow`) with DWM client-area cropping (`DWMWA_EXTENDED_FRAME_BOUNDS` + `ClientToScreen`), automatically falling back to `PrintWindow` if WGC is unavailable in the current session.
+- **Low-Latency Media Foundation H.264:** Converts BGRA to BT.709 NV12 and encodes/decodes with `CLSID_MSH264EncoderMFT` / `CLSID_MSH264DecoderMFT` in low-latency zero-B-frame mode, handling odd window dimensions and dynamic resize (`MF_E_TRANSFORM_STREAM_CHANGE`).
+- **Launch-or-Attach Semantics:** Looking up an `app_id` attaches to an already-open window (restoring it if minimized) without restarting it, or launches the executable and waits for its window if closed.
+- **Native Input & Resizing:** Forwards mouse moves, clicks (`Left`/`Right`/`Middle`/`X1`/`X2`), vertical & horizontal wheel events, and hardware scan-code keyboard events (including extended keys) across multi-monitor virtual-desktop coordinates (`SendInput` with `MOUSEEVENTF_VIRTUALDESK`). Resizing the local viewer window resizes the remote client area (`SetWindowPos`).
+- **Screensaver Handling:** Wakes an active screensaver and holds `SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)` on a dedicated keep-awake thread while a stream is active, releasing it when the session ends.
+
+---
+
+## Workspace Structure
+
+| Crate | Purpose |
+|---|---|
+| [`crates/protocol`](crates/protocol) | Wire messages (`ControlRequest`, `ControlEvent`, `InputEvent`, `VideoFrameHeader`), async framing, and TLS fingerprint pinning |
+| [`crates/video`](crates/video) | BT.709 BGRA ↔ NV12 ↔ XRGB conversion and Media Foundation H.264 encoder/decoder |
+| [`crates/host`](crates/host) | `window-control-host.exe` server, config, window enumeration/icon extraction, WGC/`PrintWindow` capture, `SendInput`, screensaver guard |
+| [`crates/client`](crates/client) | `window-control.exe` CLI (`pair`, `list`, `windows`, `open`) and `winit` + `softbuffer` native viewer |
+
+---
+
+## Building
+
+Requires Rust 1.95+ on Windows (`x86_64-pc-windows-msvc`):
+
+```powershell
+cargo build --release --workspace
+```
+
+Outputs:
+- `target\release\window-control-host.exe` (run on the host PC, e.g. `JornComputer`)
+- `target\release\window-control.exe` (copy to or build on the client PC, e.g. `Keiya`)
+
+---
+
+## Quick Start
+
+### 1. On the Host (`JornComputer`)
+
+Initialize `%APPDATA%\window-control\host.toml` and generate the TLS certificate:
+
+```powershell
+.\target\release\window-control-host.exe init-config
+```
+
+This prints your host's SHA-256 certificate fingerprint, generated `auth_token`, and the exact `pair` command to run on `Keiya`. Start listening on UDP port `7842` (make sure Windows Firewall allows inbound UDP `7842` on Private/Tailscale networks):
+
+```powershell
+.\target\release\window-control-host.exe serve
+```
+
+Other host commands:
+
+```powershell
+.\target\release\window-control-host.exe list-windows
+.\target\release\window-control-host.exe print-pairing
+```
+
+### 2. On the Client (`Keiya`)
+
+Pair once using the host's LAN/Tailscale hostname (or IP), auth token, and SHA-256 fingerprint:
+
+```powershell
+window-control.exe pair --host jorncomputer:7842 --token <AUTH_TOKEN> --fingerprint <CERT_SHA256>
+```
+
+List configured apps or currently open windows on the host:
+
+```powershell
+window-control.exe list
+window-control.exe windows
+```
+
+Open a configured app (attaches if running, or launches if stopped):
+
+```powershell
+window-control.exe open aurora
+window-control.exe open aurora-ng
+window-control.exe open music-library
+window-control.exe open totalcmd
+```
+
+Or attach directly to any open window by HWND:
+
+```powershell
+window-control.exe open 0x1a0b2c --hwnd
+```
+
+Optional flags on `open`:
+- `--width <px>` / `--height <px>`: resize the remote window's client area on attach
+- `--close-remote-on-exit`: send `WM_CLOSE` to the remote window when you close the local viewer (by default, closing the local viewer leaves the remote app running)
+- `--host`, `--token`, `--fingerprint`, `--config <path>`, `--insecure`: per-invocation connection overrides
+
+---
+
+## Configuration
+
+### Host (`%APPDATA%\window-control\host.toml`)
+
+Created automatically on first run of `init-config` or `serve`:
+
+```toml
+bind_addr = "0.0.0.0:7842"
+auth_token = "<auto-generated-32-hex>"
+cert_path = "C:\\Users\\...\\AppData\\Roaming\\window-control\\host-cert.der"
+key_path = "C:\\Users\\...\\AppData\\Roaming\\window-control\\host-key.der"
+fps = 60
+bitrate_kbps = 12000
+
+[apps.aurora]
+name = "Aurora"
+exe = "C:\\Users\\jtill\\AppData\\Local\\Aurora\\aurora.exe"
+args = []
+capture_mode = "client"
+
+[apps.aurora-ng]
+name = "Aurora NG"
+exe = "C:\\Users\\jtill\\AppData\\Local\\Programs\\Aurora NG\\Aurora NG.exe"
+args = []
+capture_mode = "client"
+
+[apps.music-library]
+name = "Music Library"
+exe = "C:\\Users\\jtill\\AppData\\Local\\Music Library\\music-library.exe"
+args = []
+capture_mode = "client"
+
+[apps.totalcmd]
+name = "Total Commander"
+exe = "C:\\Program Files\\totalcmd\\TOTALCMD64.EXE"
+args = []
+capture_mode = "client"
+```
+
+- `capture_mode = "client"` (default): crops out the remote Windows titlebar/borders so the local window frame hosts the app content seamlessly.
+- `capture_mode = "window"`: streams the full DWM window bounds including the remote frame.
+
+### Client (`%APPDATA%\window-control\client.toml`)
+
+```toml
+host = "jorncomputer:7842"
+auth_token = "<auto-generated-32-hex>"
+cert_fingerprint = "aa:bb:cc:..."
+trust_on_first_use = true
+```
+
+---
+
+## Development & Verification
+
+```powershell
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+---
+
+## Roadmap
+
+- **Milestone 2 — Per-App Music Audio:** Windows 11 WASAPI Process Loopback (`INCLUDE_TARGET_PROCESS_TREE`) → Opus 256 kbps (with optional lossless PCM), plus automatic host speaker mute/restore while streaming.
+- **Milestone 3 — Multi-Window & Desktop Integration:** PID popup/dialog/menu mirroring (`SetWinEventHook`) for apps like Total Commander, cursor shape sync, and bidirectional clipboard sync.
+- **Milestone 4 — Launcher, Taskbar Shortcuts & Auto-Start:** Tray launcher UI on `Keiya`, `.lnk` shortcut generator with extracted `.ico` icons and per-app `AppUserModelID`s for separate taskbar pinning, and Windows logon Scheduled Task installer for `JornComputer`.
