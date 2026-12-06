@@ -1,6 +1,6 @@
 use crate::capture::{CapturedFrame, LatestFrameSlot, WindowCapturer};
 use crate::config::{CaptureMode, HostConfig};
-use crate::input::InputInjector;
+use crate::input::{InputInjector, focus_window};
 use crate::screensaver::{ScreensaverGuard, ScreensaverManager};
 use crate::window_mgr::{
     attach_or_launch_app, close_window, find_window_for_exe, get_window_metadata, hwnd_from_u64,
@@ -315,6 +315,7 @@ async fn start_window_stream(
         if let (Some(w), Some(h)) = (initial_width, initial_height) {
             let _ = resize_client_area(hwnd, w, h);
         }
+        let _ = focus_window(hwnd);
         get_window_metadata(hwnd, true)
     })
     .await??;
@@ -424,20 +425,45 @@ async fn start_window_stream(
     let conn_in = conn.clone();
     let stop_in = Arc::clone(&stop);
     let input_task = tokio::spawn(async move {
-        let mut injector = InputInjector::new();
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel::<InputEvent>();
+        let worker = std::thread::Builder::new()
+            .name(format!("wc-input-{hwnd_raw:x}"))
+            .spawn(move || {
+                let mut injector = InputInjector::new();
+                while let Ok(ev) = ev_rx.recv() {
+                    injector.apply_event(hwnd_raw, ev);
+                }
+            })
+            .ok();
+
         while !stop_in.load(Ordering::Relaxed) {
             let Ok(mut uni_recv) = conn_in.accept_uni().await else {
                 break;
             };
+            info!(hwnd = format_args!("0x{hwnd_raw:x}"), "input stream accepted");
             while !stop_in.load(Ordering::Relaxed) {
                 match read_json_message::<_, InputEvent>(&mut uni_recv).await {
                     Ok(ev) => {
-                        injector.apply_event(hwnd_raw, ev);
+                        if matches!(ev, InputEvent::MouseButton { .. } | InputEvent::Key { .. }) {
+                            debug!(?ev, "forwarding input event");
+                        }
+                        if ev_tx.send(ev).is_err() {
+                            break;
+                        }
                     }
-                    Err(_) => break,
+                    Err(err) => {
+                        if !stop_in.load(Ordering::Relaxed) {
+                            warn!(?err, "input stream read ended");
+                        }
+                        break;
+                    }
                 }
             }
-            injector.release_all_keys();
+            let _ = ev_tx.send(InputEvent::ReleaseAllKeys);
+        }
+        drop(ev_tx);
+        if let Some(handle) = worker {
+            let _ = tokio::task::spawn_blocking(move || handle.join()).await;
         }
     });
 

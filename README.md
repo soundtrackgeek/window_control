@@ -155,6 +155,20 @@ trust_on_first_use = true
 
 ---
 
+## Troubleshooting
+
+- **Tailscale MTU (`WSAEMSGSIZE` / error 10040):** QUIC sets `initial_mtu(1200)` with MTU discovery disabled so UDP datagrams remain below Tailscale's 1280-byte TUN MTU.
+- **Firewall:** Ensure Windows Firewall allows inbound UDP port `7842` on Private and Tailscale networks on the host PC (`JornComputer`).
+- **RDP sessions:** If the host PC is currently viewed through Remote Desktop (`mstsc.exe`), do **not** minimize the RDP window while sending input — Windows suspends RDP session GUI input when the RDP client window is minimized. Either keep the RDP window unminimized or disconnect RDP and let the host remain on its console/virtual display.
+- **Input diagnostics:** Run the host with debug logging to inspect accepted input streams and mouse/keyboard events:
+
+  ```powershell
+  $env:RUST_LOG = "debug"
+  .\target\release\window-control-host.exe serve
+  ```
+
+---
+
 ## Development & Verification
 
 ```powershell

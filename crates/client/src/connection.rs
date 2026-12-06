@@ -303,23 +303,25 @@ fn spawn_command_writer(
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 ClientCommand::Input(ev) => {
-                    if write_json_message(&mut input_send, &ev).await.is_err() {
+                    if let Err(err) = write_json_message(&mut input_send, &ev).await {
+                        warn!(?err, "failed to send input event");
                         break;
                     }
                 }
                 ClientCommand::Resize { width, height } => {
-                    if write_json_message(&mut ctrl_send, &ControlRequest::Resize { width, height })
-                        .await
-                        .is_err()
+                    if let Err(err) =
+                        write_json_message(&mut ctrl_send, &ControlRequest::Resize { width, height })
+                            .await
                     {
+                        warn!(?err, "failed to send Resize");
                         break;
                     }
                 }
                 ClientCommand::RequestKeyframe => {
-                    if write_json_message(&mut ctrl_send, &ControlRequest::RequestKeyframe)
-                        .await
-                        .is_err()
+                    if let Err(err) =
+                        write_json_message(&mut ctrl_send, &ControlRequest::RequestKeyframe).await
                     {
+                        warn!(?err, "failed to send RequestKeyframe");
                         break;
                     }
                 }

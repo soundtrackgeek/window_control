@@ -86,6 +86,9 @@ fn default_transport_config() -> Result<Arc<quinn::TransportConfig>> {
         quinn::IdleTimeout::try_from(Duration::from_secs(30)).context("idle timeout")?,
     ));
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    // Keep QUIC UDP datagrams below Tailscale's 1280-byte TUN MTU to avoid WSAEMSGSIZE (10040).
+    transport.initial_mtu(1200);
+    transport.mtu_discovery_config(None);
     Ok(Arc::new(transport))
 }
 

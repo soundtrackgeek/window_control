@@ -2675,7 +2675,7 @@ dependencies = [
 
 [[package]]
 name = "window-control-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2696,7 +2696,7 @@ dependencies = [
 
 [[package]]
 name = "window-control-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2716,7 +2716,7 @@ dependencies = [
 
 [[package]]
 name = "window-control-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -2735,7 +2735,7 @@ dependencies = [
 
 [[package]]
 name = "window-control-video"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "thiserror 2.0.21",

@@ -8,9 +8,9 @@ use window_control_host::config::HostConfig;
 use window_control_host::session::run_server;
 use window_control_host::window_mgr::enable_per_monitor_dpi_awareness;
 use window_control_protocol::{
-    ControlEvent, ControlRequest, PROTOCOL_VERSION, build_client_config, build_server_config,
-    install_crypto_provider, load_or_generate_host_cert, read_json_message, read_video_frame,
-    write_json_message,
+    ControlEvent, ControlRequest, InputEvent, MouseButton, PROTOCOL_VERSION, build_client_config,
+    build_server_config, install_crypto_provider, load_or_generate_host_cert, read_json_message,
+    read_video_frame, write_json_message,
 };
 use window_control_video::MfH264Decoder;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
@@ -262,6 +262,34 @@ async fn e2e_quic_wgc_h264_loopback() {
     assert!(meta.client_width >= 200 && meta.client_height >= 150);
 
     let mut video_recv = conn.accept_uni().await.expect("accept video uni-stream");
+    let mut input_send = conn.open_uni().await.expect("open input uni-stream");
+    for ev in [
+        InputEvent::MouseMove { nx: 0.5, ny: 0.5 },
+        InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+            nx: 0.5,
+            ny: 0.5,
+        },
+        InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: false,
+            nx: 0.5,
+            ny: 0.5,
+        },
+        InputEvent::Key {
+            scancode: 0x1E,
+            pressed: true,
+        },
+        InputEvent::Key {
+            scancode: 0x1E,
+            pressed: false,
+        },
+    ] {
+        write_json_message(&mut input_send, &ev)
+            .await
+            .expect("send input event");
+    }
     let mut decoder = MfH264Decoder::new().expect("H264 decoder");
 
     let mut decoded_frames = Vec::new();
@@ -320,6 +348,7 @@ async fn e2e_quic_wgc_h264_loopback() {
         "decoded WGC pixel color drifted too far from solid blue: avg_diff={avg_diff}"
     );
 
+    let _ = input_send.finish();
     write_json_message(
         &mut ctrl_send,
         &ControlRequest::CloseSession {

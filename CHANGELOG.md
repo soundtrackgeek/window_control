@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-06
+
+### Fixed
+
+- Capped QUIC initial MTU to 1200 bytes and disabled MTU discovery (`quinn::TransportConfig`) to eliminate `quinn_udp` `WSAEMSGSIZE` (error `10040`) warnings over Tailscale's 1280-byte MTU.
+- Split mouse positioning (`SetCursorPos`) from `SendInput` mouse button/wheel injection and upgraded `focus_window` (restore, brief `HWND_TOPMOST`/`HWND_NOTOPMOST` Z-order lift, `AttachThreadInput`, `SetForegroundWindow`) so clicks and keyboard events reliably activate and register in WebView2/Tauri apps and RDP sessions.
+- Added dedicated host input worker thread, attach-time foreground focus, input-stream / `SendInput` failure diagnostics, and E2E input-stream loopback test coverage.
+
 ## [0.1.0] - 2026-12-06
 
 ### Added
