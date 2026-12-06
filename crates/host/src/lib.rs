@@ -1,8 +1,11 @@
 pub mod audio_capture;
 pub mod audio_mute;
 pub mod capture;
+pub mod clipboard;
 pub mod config;
+pub mod cursor;
 pub mod input;
+pub mod popup_tracker;
 pub mod screensaver;
 pub mod session;
 pub mod window_mgr;

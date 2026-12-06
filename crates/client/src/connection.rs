@@ -1,26 +1,44 @@
+use crate::clipboard::ClipboardWatcher;
 use anyhow::{Context, Result, anyhow, bail};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use window_control_audio::{AudioDecoder, AudioPlayer, SAMPLES_PER_FRAME};
 use window_control_protocol::{
-    AppEntry, AudioStreamInfo, ControlEvent, ControlRequest, DEFAULT_PORT, InputEvent,
-    PROTOCOL_VERSION, STREAM_KIND_AUDIO, STREAM_KIND_VIDEO, WindowEntry, WindowMetadata,
-    build_client_config, read_audio_frame, read_json_message, read_stream_kind, read_video_frame,
-    write_json_message,
+    AppEntry, AudioStreamInfo, ClipboardData, ControlEvent, ControlRequest, CursorShape,
+    DEFAULT_PORT, PROTOCOL_VERSION, PopupInfo, RoutedInput, STREAM_KIND_AUDIO,
+    STREAM_KIND_POPUP_VIDEO, STREAM_KIND_VIDEO, WindowEntry, WindowMetadata, build_client_config,
+    read_audio_frame, read_json_message, read_popup_stream_hwnd, read_stream_kind,
+    read_video_frame, write_json_message,
 };
 use window_control_video::{DecodedFrame, MfH264Decoder};
 use winit::event_loop::EventLoopProxy;
 
 #[derive(Debug)]
 pub enum ViewerEvent {
-    FrameReady,
+    FrameReady {
+        hwnd: u64,
+    },
     MetadataUpdated {
         title: String,
         client_width: u32,
         client_height: u32,
+    },
+    PopupOpened {
+        popup: PopupInfo,
+    },
+    PopupUpdated {
+        popup: PopupInfo,
+    },
+    PopupClosed {
+        hwnd: u64,
+    },
+    CursorChanged {
+        shape: CursorShape,
     },
     Disconnected {
         reason: String,
@@ -29,8 +47,11 @@ pub enum ViewerEvent {
 
 #[derive(Debug)]
 pub enum ClientCommand {
-    Input(InputEvent),
+    Input(RoutedInput),
     Resize { width: u32, height: u32 },
+    ResizePopup { hwnd: u64, width: u32, height: u32 },
+    ClosePopup { hwnd: u64 },
+    SetClipboard(ClipboardData),
     RequestKeyframe,
     Close { close_remote_window: bool },
 }
@@ -158,17 +179,35 @@ pub async fn fetch_windows(host: &mut ConnectedHost) -> Result<Vec<WindowEntry>>
     }
 }
 
+pub type FrameSlot = Arc<Mutex<Option<DecodedFrame>>>;
+pub type PopupFrameSlots = Arc<Mutex<HashMap<u64, FrameSlot>>>;
+
 pub struct ActiveViewerSession {
     pub host_name: String,
     pub metadata: WindowMetadata,
-    pub latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
+    pub latest_frame: FrameSlot,
+    pub popup_frame_slots: PopupFrameSlots,
     pub cmd_tx: mpsc::UnboundedSender<ClientCommand>,
+    clipboard_stop: Arc<AtomicBool>,
+    _clipboard_watcher: Option<Arc<ClipboardWatcher>>,
+}
+
+impl Drop for ActiveViewerSession {
+    fn drop(&mut self) {
+        self.clipboard_stop.store(true, Ordering::SeqCst);
+    }
+}
+
+pub fn get_or_create_frame_slot(slots: &PopupFrameSlots, hwnd: u64) -> FrameSlot {
+    let mut guard = slots.lock().expect("popup slots mutex poisoned");
+    Arc::clone(guard.entry(hwnd).or_insert_with(|| Arc::new(Mutex::new(None))))
 }
 
 pub async fn attach_and_start_session(
     mut host: ConnectedHost,
     request: ControlRequest,
     proxy: EventLoopProxy<ViewerEvent>,
+    clipboard_enabled: bool,
 ) -> Result<ActiveViewerSession> {
     write_json_message(&mut host.ctrl_send, &request).await?;
     let (metadata, audio_info) =
@@ -190,10 +229,15 @@ pub async fn attach_and_start_session(
         "attached to remote window"
     );
 
+    let popup_frame_slots = Arc::new(Mutex::new(HashMap::new()));
+    let cmd_pair = mpsc::unbounded_channel::<ClientCommand>();
+    let (cmd_tx, cmd_rx) = cmd_pair;
+
     let expected_streams = if audio_info.is_some() { 2 } else { 1 };
     let mut video_recv: Option<RecvStream> = None;
     let mut audio_recv: Option<RecvStream> = None;
-    for _ in 0..expected_streams {
+    let mut initial_popups: Vec<(u64, RecvStream)> = Vec::new();
+    while video_recv.is_none() || (audio_info.is_some() && audio_recv.is_none()) {
         let mut stream = host
             .conn
             .accept_uni()
@@ -213,7 +257,16 @@ pub async fn attach_and_start_session(
                     bail!("host opened duplicate audio stream");
                 }
             }
+            STREAM_KIND_POPUP_VIDEO => {
+                let pop_hwnd = read_popup_stream_hwnd(&mut stream)
+                    .await
+                    .context("read popup stream HWND")?;
+                initial_popups.push((pop_hwnd, stream));
+            }
             other => bail!("unknown incoming stream kind: {other}"),
+        }
+        if initial_popups.len() > 16 && video_recv.is_none() {
+            bail!("host opened too many streams ({expected_streams} expected) without video");
         }
     }
     let video_recv = video_recv.context("host did not open video stream")?;
@@ -224,10 +277,11 @@ pub async fn attach_and_start_session(
         .await
         .context("open input stream to host")?;
 
+    let primary_hwnd = metadata.hwnd;
     let latest_frame = Arc::new(Mutex::new(None));
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ClientCommand>();
 
     spawn_video_pipeline(
+        primary_hwnd,
         video_recv,
         Arc::clone(&latest_frame),
         cmd_tx.clone(),
@@ -236,18 +290,83 @@ pub async fn attach_and_start_session(
     if let (Some(audio_stream), Some(info)) = (audio_recv, audio_info) {
         spawn_audio_pipeline(audio_stream, info);
     }
-    spawn_control_reader(host.ctrl_recv, proxy);
+    for (pop_hwnd, stream) in initial_popups {
+        let slot = get_or_create_frame_slot(&popup_frame_slots, pop_hwnd);
+        spawn_video_pipeline(pop_hwnd, stream, slot, cmd_tx.clone(), proxy.clone());
+    }
+    spawn_popup_stream_acceptor(
+        host.conn.clone(),
+        Arc::clone(&popup_frame_slots),
+        cmd_tx.clone(),
+        proxy.clone(),
+    );
+
+    let clipboard_stop = Arc::new(AtomicBool::new(false));
+    let clipboard_watcher = if clipboard_enabled {
+        let (clip_tx, mut clip_rx) = mpsc::unbounded_channel();
+        let watcher = Arc::new(ClipboardWatcher::start(Arc::clone(&clipboard_stop), clip_tx));
+        let cmd_clip = cmd_tx.clone();
+        let cstop = Arc::clone(&clipboard_stop);
+        tokio::spawn(async move {
+            while let Some(data) = clip_rx.recv().await {
+                if cstop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if cmd_clip.send(ClientCommand::SetClipboard(data)).is_err() {
+                    break;
+                }
+            }
+        });
+        Some(watcher)
+    } else {
+        None
+    };
+
+    spawn_control_reader(host.ctrl_recv, proxy, clipboard_watcher.clone());
     spawn_command_writer(host.endpoint, host.conn, host.ctrl_send, input_send, cmd_rx);
 
     Ok(ActiveViewerSession {
         host_name: host.host_name,
         metadata,
         latest_frame,
+        popup_frame_slots,
         cmd_tx,
+        clipboard_stop,
+        _clipboard_watcher: clipboard_watcher,
     })
 }
 
+fn spawn_popup_stream_acceptor(
+    conn: Connection,
+    popup_frame_slots: PopupFrameSlots,
+    cmd_tx: mpsc::UnboundedSender<ClientCommand>,
+    proxy: EventLoopProxy<ViewerEvent>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let Ok(mut stream) = conn.accept_uni().await else {
+                break;
+            };
+            match read_stream_kind(&mut stream).await {
+                Ok(STREAM_KIND_POPUP_VIDEO) => {
+                    let Ok(pop_hwnd) = read_popup_stream_hwnd(&mut stream).await else {
+                        continue;
+                    };
+                    let slot = get_or_create_frame_slot(&popup_frame_slots, pop_hwnd);
+                    spawn_video_pipeline(pop_hwnd, stream, slot, cmd_tx.clone(), proxy.clone());
+                }
+                Ok(other) => {
+                    warn!(kind = other, "unexpected late uni-stream kind from host");
+                }
+                Err(_) => break,
+            }
+        }
+        debug!("popup uni-stream acceptor exited");
+    });
+}
+
 fn spawn_video_pipeline(
+    target_hwnd: u64,
     mut video_recv: RecvStream,
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
     cmd_tx: mpsc::UnboundedSender<ClientCommand>,
@@ -261,11 +380,11 @@ fn spawn_video_pipeline(
                 break;
             }
         }
-        debug!("video stream receiver exited");
+        debug!(hwnd = format_args!("0x{target_hwnd:x}"), "video stream receiver exited");
     });
 
     std::thread::Builder::new()
-        .name("wc-video-decode".into())
+        .name(format!("wc-vdec-{target_hwnd:x}"))
         .spawn(move || {
             let mut decoder = match MfH264Decoder::new() {
                 Ok(d) => d,
@@ -287,6 +406,7 @@ fn spawn_video_pipeline(
                             if !logged_first {
                                 logged_first = true;
                                 info!(
+                                    hwnd = format_args!("0x{target_hwnd:x}"),
                                     width = last.width,
                                     height = last.height,
                                     "decoded first video frame"
@@ -295,7 +415,7 @@ fn spawn_video_pipeline(
                             if let Ok(mut guard) = latest_frame.lock() {
                                 *guard = Some(last);
                             }
-                            let _ = proxy.send_event(ViewerEvent::FrameReady);
+                            let _ = proxy.send_event(ViewerEvent::FrameReady { hwnd: target_hwnd });
                         }
                     }
                     Err(err) => {
@@ -369,7 +489,11 @@ fn spawn_audio_pipeline(mut audio_recv: RecvStream, info: AudioStreamInfo) {
     }
 }
 
-fn spawn_control_reader(mut ctrl_recv: RecvStream, proxy: EventLoopProxy<ViewerEvent>) {
+fn spawn_control_reader(
+    mut ctrl_recv: RecvStream,
+    proxy: EventLoopProxy<ViewerEvent>,
+    clipboard_watcher: Option<Arc<ClipboardWatcher>>,
+) {
     tokio::spawn(async move {
         loop {
             match read_json_message::<_, ControlEvent>(&mut ctrl_recv).await {
@@ -383,6 +507,29 @@ fn spawn_control_reader(mut ctrl_recv: RecvStream, proxy: EventLoopProxy<ViewerE
                         client_width,
                         client_height,
                     });
+                }
+                Ok(ControlEvent::PopupOpened { popup }) => {
+                    let _ = proxy.send_event(ViewerEvent::PopupOpened { popup });
+                }
+                Ok(ControlEvent::PopupUpdated { popup }) => {
+                    let _ = proxy.send_event(ViewerEvent::PopupUpdated { popup });
+                }
+                Ok(ControlEvent::PopupClosed { hwnd }) => {
+                    let _ = proxy.send_event(ViewerEvent::PopupClosed { hwnd });
+                }
+                Ok(ControlEvent::CursorChanged { shape }) => {
+                    let _ = proxy.send_event(ViewerEvent::CursorChanged { shape });
+                }
+                Ok(ControlEvent::ClipboardUpdated { data }) => {
+                    if let Some(watcher) = &clipboard_watcher {
+                        let w = Arc::clone(watcher);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Err(err) = w.apply_remote(data) {
+                                warn!(?err, "failed to apply host clipboard update");
+                            }
+                        })
+                        .await;
+                    }
                 }
                 Ok(ControlEvent::RemoteClosed { reason }) => {
                     let _ = proxy.send_event(ViewerEvent::Disconnected { reason });
@@ -413,8 +560,8 @@ fn spawn_command_writer(
     tokio::spawn(async move {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                ClientCommand::Input(ev) => {
-                    if let Err(err) = write_json_message(&mut input_send, &ev).await {
+                ClientCommand::Input(routed) => {
+                    if let Err(err) = write_json_message(&mut input_send, &routed).await {
                         warn!(?err, "failed to send input event");
                         break;
                     }
@@ -425,6 +572,43 @@ fn spawn_command_writer(
                             .await
                     {
                         warn!(?err, "failed to send Resize");
+                        break;
+                    }
+                }
+                ClientCommand::ResizePopup {
+                    hwnd,
+                    width,
+                    height,
+                } => {
+                    if let Err(err) = write_json_message(
+                        &mut ctrl_send,
+                        &ControlRequest::ResizePopup {
+                            hwnd,
+                            width,
+                            height,
+                        },
+                    )
+                    .await
+                    {
+                        warn!(?err, "failed to send ResizePopup");
+                        break;
+                    }
+                }
+                ClientCommand::ClosePopup { hwnd } => {
+                    if let Err(err) =
+                        write_json_message(&mut ctrl_send, &ControlRequest::ClosePopup { hwnd })
+                            .await
+                    {
+                        warn!(?err, "failed to send ClosePopup");
+                        break;
+                    }
+                }
+                ClientCommand::SetClipboard(data) => {
+                    if let Err(err) =
+                        write_json_message(&mut ctrl_send, &ControlRequest::SetClipboard { data })
+                            .await
+                    {
+                        warn!(?err, "failed to send SetClipboard");
                         break;
                     }
                 }

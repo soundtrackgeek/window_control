@@ -1,6 +1,6 @@
 use crate::window_mgr::{
-    get_client_rect_screen, get_process_exe, get_window_pid, get_window_title, hwnd_from_u64,
-    is_window_valid,
+    get_client_rect_screen, get_process_exe, get_window_pid, get_window_rect_screen,
+    get_window_title, hwnd_from_u64, is_window_valid,
 };
 use std::collections::HashSet;
 use std::thread;
@@ -80,7 +80,13 @@ impl InputInjector {
         }
     }
 
-    pub fn apply_event(&mut self, hwnd_raw: u64, event: InputEvent) {
+    pub fn apply_event(
+        &mut self,
+        hwnd_raw: u64,
+        event: InputEvent,
+        window_mode: bool,
+        allow_focus: bool,
+    ) {
         let hwnd = hwnd_from_u64(hwnd_raw);
         if !is_window_valid(hwnd) {
             return;
@@ -88,7 +94,7 @@ impl InputInjector {
 
         match event {
             InputEvent::MouseMove { nx, ny } => {
-                let _ = self.move_cursor_to_client(hwnd, nx, ny);
+                let _ = self.move_cursor_to_target(hwnd, nx, ny, window_mode);
             }
             InputEvent::MouseButton {
                 button,
@@ -96,11 +102,11 @@ impl InputInjector {
                 nx,
                 ny,
             } => {
-                if pressed && focus_window(hwnd) {
+                if allow_focus && pressed && focus_window(hwnd) {
                     // Brief settle so WebView2/Chromium activates and async Z-order settles before button-down.
                     thread::sleep(Duration::from_millis(15));
                 }
-                if self.move_cursor_to_client(hwnd, nx, ny) {
+                if self.move_cursor_to_target(hwnd, nx, ny, window_mode) {
                     let (flags, data) = match (button, pressed) {
                         (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
                         (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -122,7 +128,7 @@ impl InputInjector {
                 nx,
                 ny,
             } => {
-                if self.move_cursor_to_client(hwnd, nx, ny) {
+                if self.move_cursor_to_target(hwnd, nx, ny, window_mode) {
                     if delta_y != 0 {
                         self.send_mouse(delta_y as u32, MOUSEEVENTF_WHEEL);
                     }
@@ -133,7 +139,9 @@ impl InputInjector {
             }
             InputEvent::Key { scancode, pressed } => {
                 if pressed {
-                    let _ = focus_window(hwnd);
+                    if allow_focus {
+                        let _ = focus_window(hwnd);
+                    }
                     self.pressed_scancodes.insert(scancode);
                 } else {
                     self.pressed_scancodes.remove(&scancode);
@@ -142,7 +150,9 @@ impl InputInjector {
             }
             InputEvent::FocusChanged { focused } => {
                 if focused {
-                    let _ = focus_window(hwnd);
+                    if allow_focus {
+                        let _ = focus_window(hwnd);
+                    }
                 } else {
                     self.release_all_keys();
                 }
@@ -160,8 +170,13 @@ impl InputInjector {
         }
     }
 
-    fn move_cursor_to_client(&mut self, hwnd: HWND, nx: f32, ny: f32) -> bool {
-        let Some((cx, cy, cw, ch)) = get_client_rect_screen(hwnd) else {
+    fn move_cursor_to_target(&mut self, hwnd: HWND, nx: f32, ny: f32, window_mode: bool) -> bool {
+        let rect = if window_mode {
+            get_window_rect_screen(hwnd)
+        } else {
+            get_client_rect_screen(hwnd)
+        };
+        let Some((cx, cy, cw, ch)) = rect else {
             return false;
         };
         if cw == 0 || ch == 0 {

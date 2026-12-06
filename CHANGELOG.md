@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-06
+
+### Added
+
+- Added multi-window popup, dialog, and menu mirroring (`crates/host/src/popup_tracker.rs` + `crates/client/src/viewer.rs`) using `SetWinEventHook` + 250 ms reconciliation sweeps scoped to the attached app's PID: each popup opens a dedicated `STREAM_KIND_POPUP_VIDEO` QUIC stream and an owned `winit` window on the client (borderless `AlwaysOnTop` non-activating windows via fast `PrintWindow` for menus like `#32768`, decorated client-cropped windows for dialogs/Lister, and per-HWND input/resize/close routing).
+- Added cursor shape synchronization (`crates/host/src/cursor.rs`) mapping standard Windows `GetCursorInfo` cursor handles to `CursorShape` variants and applying native `winit::window::CursorIcon` / cursor visibility updates across primary and popup viewer windows.
+- Added bidirectional clipboard synchronization (`crates/host/src/clipboard.rs` + `crates/client/src/clipboard.rs`) supporting UTF-8 text (`CF_UNICODETEXT`) and DIB images (`CF_DIB`) with sequence-number polling and SHA-256 content deduplication to prevent echo loops.
+- Added `--no-clipboard` and `--no-popups` flags on `window-control open`, backwards-compatible `#[serde(default)]` `clipboard_sync`, `cursor_sync`, and `popup_mirroring` config keys, and unit tests for protocol serialization, popup stream framing, cursor polling, clipboard deduplication, and popup window classification.
+
+### Changed
+
+- Bumped workspace crate versions to `0.3.0` and wire `PROTOCOL_VERSION` from `2` to `3` (`RoutedInput`, `PopupInfo`, `CursorShape`, `ClipboardData`, and popup control events/requests).
+
 ## [0.2.3] - 2026-12-06
 
 ### Fixed

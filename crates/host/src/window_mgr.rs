@@ -21,11 +21,12 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, EnumWindows, GCLP_HICON, GCLP_HICONSM, GW_OWNER, GWL_EXSTYLE, GetClassLongPtrW,
-    GetClientRect, GetIconInfo, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO,
-    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG,
-    SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageTimeoutW,
-    SetWindowPos, ShowWindowAsync, WM_CLOSE, WM_GETICON, WM_NULL, WS_EX_TOOLWINDOW,
+    GetClassNameW, GetClientRect, GetIconInfo, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL,
+    ICON_SMALL2, ICONINFO, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    SMTO_ABORTIFHUNG, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SendMessageTimeoutW, SetWindowPos, ShowWindowAsync, WM_CLOSE, WM_GETICON, WM_NULL,
+    WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -143,6 +144,23 @@ pub fn get_client_rect_screen(hwnd: HWND) -> Option<(i32, i32, u32, u32)> {
         return None;
     }
     Some((origin.x, origin.y, w, h))
+}
+
+pub fn get_window_rect_screen(hwnd: HWND) -> Option<(i32, i32, u32, u32)> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    let w = (rect.right - rect.left).max(0) as u32;
+    let h = (rect.bottom - rect.top).max(0) as u32;
+    Some((rect.left, rect.top, w, h))
+}
+
+pub fn get_window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())])
 }
 
 struct EnumWindowsState {

@@ -1,8 +1,11 @@
 use crate::audio_capture::{EncodedAudioFrame, ProcessAudioCapturer};
 use crate::audio_mute::{AudioMuteGuard, AudioMuteManager};
 use crate::capture::{CapturedFrame, LatestFrameSlot, WindowCapturer};
+use crate::clipboard::ClipboardWatcher;
 use crate::config::{CaptureMode, HostConfig};
+use crate::cursor::CursorTracker;
 use crate::input::{InputInjector, focus_window};
+use crate::popup_tracker::{PopupChange, PopupTracker};
 use crate::screensaver::{ScreensaverGuard, ScreensaverManager};
 use crate::window_mgr::{
     attach_or_launch_app, close_window, find_window_for_exe, get_window_cloaked,
@@ -10,15 +13,17 @@ use crate::window_mgr::{
     list_windows, resize_client_area,
 };
 use anyhow::{Context, Result};
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use window_control_protocol::{
-    AppEntry, AudioConfig, ControlEvent, ControlRequest, InputEvent, PROTOCOL_VERSION,
-    STREAM_KIND_AUDIO, STREAM_KIND_VIDEO, VIDEO_FLAG_KEYFRAME, VideoFrameHeader, read_json_message,
-    write_audio_frame, write_json_message, write_stream_kind, write_video_frame,
+    AppEntry, AudioConfig, ControlEvent, ControlRequest, InputEvent, PROTOCOL_VERSION, PopupInfo,
+    RoutedInput, STREAM_KIND_AUDIO, STREAM_KIND_VIDEO, VIDEO_FLAG_KEYFRAME, VideoFrameHeader,
+    read_json_message, write_audio_frame, write_json_message, write_popup_stream_header,
+    write_stream_kind, write_video_frame,
 };
 use window_control_video::MfH264Encoder;
 
@@ -54,13 +59,38 @@ pub async fn run_server_with_mute(
     Ok(())
 }
 
+struct PopupStreamHandle {
+    stop: Arc<AtomicBool>,
+    cap_stop: Arc<AtomicBool>,
+    slot: Arc<LatestFrameSlot>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl PopupStreamHandle {
+    fn shutdown(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.cap_stop.store(true, Ordering::SeqCst);
+        self.slot.wake();
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+    }
+}
+
 struct ActiveStream {
     hwnd_raw: u64,
     force_keyframe: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     cap_stop: Arc<AtomicBool>,
     audio_stop: Arc<AtomicBool>,
+    clipboard_stop: Arc<AtomicBool>,
+    popup_stop: Arc<AtomicBool>,
+    cursor_stop: Arc<AtomicBool>,
     slot: Arc<LatestFrameSlot>,
+    popup_decorated_map: Arc<Mutex<HashMap<u64, bool>>>,
+    popup_handles: Arc<Mutex<HashMap<u64, PopupStreamHandle>>>,
+    clipboard_watcher: Option<Arc<ClipboardWatcher>>,
+    _popup_tracker: Option<PopupTracker>,
     _guard: ScreensaverGuard,
     _audio_mute_guard: Option<AudioMuteGuard>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -71,7 +101,15 @@ impl ActiveStream {
         self.stop.store(true, Ordering::SeqCst);
         self.cap_stop.store(true, Ordering::SeqCst);
         self.audio_stop.store(true, Ordering::SeqCst);
+        self.clipboard_stop.store(true, Ordering::SeqCst);
+        self.popup_stop.store(true, Ordering::SeqCst);
+        self.cursor_stop.store(true, Ordering::SeqCst);
         self.slot.wake();
+        if let Ok(mut guard) = self.popup_handles.lock() {
+            for (_, handle) in guard.drain() {
+                handle.shutdown();
+            }
+        }
         for task in self.tasks.drain(..) {
             task.abort();
         }
@@ -198,6 +236,8 @@ async fn handle_connection(
                 initial_width,
                 initial_height,
                 audio,
+                clipboard,
+                popups,
             } => {
                 if let Some(prev) = active.take() {
                     prev.shutdown();
@@ -226,6 +266,8 @@ async fn handle_connection(
                             initial_width,
                             initial_height,
                             audio,
+                            clipboard,
+                            popups,
                         )
                         .await
                         {
@@ -254,6 +296,8 @@ async fn handle_connection(
                 initial_width,
                 initial_height,
                 audio,
+                clipboard,
+                popups,
             } => {
                 if let Some(prev) = active.take() {
                     prev.shutdown();
@@ -269,6 +313,8 @@ async fn handle_connection(
                     initial_width,
                     initial_height,
                     audio,
+                    clipboard,
+                    popups,
                 )
                 .await
                 {
@@ -285,6 +331,49 @@ async fn handle_connection(
                     let hwnd_raw = stream.hwnd_raw;
                     let _ = tokio::task::spawn_blocking(move || {
                         resize_client_area(hwnd_from_u64(hwnd_raw), width, height)
+                    })
+                    .await;
+                }
+            }
+            ControlRequest::ClosePopup { hwnd } => {
+                if let Some(stream) = &active
+                    && stream
+                        .popup_decorated_map
+                        .lock()
+                        .ok()
+                        .is_some_and(|m| m.contains_key(&hwnd))
+                {
+                    let _ = tokio::task::spawn_blocking(move || close_window(hwnd_from_u64(hwnd)))
+                        .await;
+                }
+            }
+            ControlRequest::ResizePopup {
+                hwnd,
+                width,
+                height,
+            } => {
+                if let Some(stream) = &active
+                    && stream
+                        .popup_decorated_map
+                        .lock()
+                        .ok()
+                        .is_some_and(|m| m.contains_key(&hwnd))
+                {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        resize_client_area(hwnd_from_u64(hwnd), width, height)
+                    })
+                    .await;
+                }
+            }
+            ControlRequest::SetClipboard { data } => {
+                if let Some(stream) = &active
+                    && let Some(watcher) = &stream.clipboard_watcher
+                {
+                    let watcher = Arc::clone(watcher);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(err) = watcher.apply_remote(data) {
+                            warn!(?err, "failed to apply remote clipboard update");
+                        }
                     })
                     .await;
                 }
@@ -352,6 +441,8 @@ async fn start_window_stream(
     initial_width: Option<u32>,
     initial_height: Option<u32>,
     requested_audio: Option<AudioConfig>,
+    requested_clipboard: Option<bool>,
+    requested_popups: Option<bool>,
 ) -> Result<ActiveStream> {
     let guard = screensaver.acquire();
     if let Some(reason) = crate::screensaver::diagnose_input_desktop() {
@@ -601,16 +692,25 @@ async fn start_window_stream(
         tasks.push(audio_send_task);
     }
 
+    let target_pid = metadata.pid;
+    let clipboard_enabled = config.clipboard_sync && requested_clipboard.unwrap_or(true);
+    let popups_enabled = config.popup_mirroring && requested_popups.unwrap_or(true);
+    let cursor_enabled = config.cursor_sync;
+    let popup_decorated_map = Arc::new(Mutex::new(HashMap::<u64, bool>::new()));
+    let popup_handles = Arc::new(Mutex::new(HashMap::<u64, PopupStreamHandle>::new()));
+
     let conn_in = conn.clone();
     let stop_in = Arc::clone(&stop);
+    let popup_map_in = Arc::clone(&popup_decorated_map);
+    let primary_window_mode = capture_mode == CaptureMode::Window;
     let input_task = tokio::spawn(async move {
-        let (ev_tx, ev_rx) = std::sync::mpsc::channel::<InputEvent>();
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel::<(u64, InputEvent, bool, bool)>();
         let worker = std::thread::Builder::new()
             .name(format!("wc-input-{hwnd_raw:x}"))
             .spawn(move || {
                 let mut injector = InputInjector::new();
-                while let Ok(ev) = ev_rx.recv() {
-                    injector.apply_event(hwnd_raw, ev);
+                while let Ok((target_hwnd, ev, win_mode, allow_focus)) = ev_rx.recv() {
+                    injector.apply_event(target_hwnd, ev, win_mode, allow_focus);
                 }
             })
             .ok();
@@ -621,12 +721,31 @@ async fn start_window_stream(
             };
             info!(hwnd = format_args!("0x{hwnd_raw:x}"), "input stream accepted");
             while !stop_in.load(Ordering::Relaxed) {
-                match read_json_message::<_, InputEvent>(&mut uni_recv).await {
-                    Ok(ev) => {
-                        if matches!(ev, InputEvent::MouseButton { .. } | InputEvent::Key { .. }) {
-                            debug!(?ev, "forwarding input event");
+                match read_json_message::<_, RoutedInput>(&mut uni_recv).await {
+                    Ok(routed) => {
+                        if matches!(
+                            routed.event,
+                            InputEvent::MouseButton { .. } | InputEvent::Key { .. }
+                        ) {
+                            debug!(?routed, "forwarding input event");
                         }
-                        if ev_tx.send(ev).is_err() {
+                        let (target_hwnd, win_mode, allow_focus) = match routed.hwnd {
+                            None => (hwnd_raw, primary_window_mode, true),
+                            Some(pop_hwnd) => {
+                                let decorated = popup_map_in
+                                    .lock()
+                                    .ok()
+                                    .and_then(|m| m.get(&pop_hwnd).copied());
+                                match decorated {
+                                    Some(dec) => (pop_hwnd, !dec, dec),
+                                    None => continue,
+                                }
+                            }
+                        };
+                        if ev_tx
+                            .send((target_hwnd, routed.event, win_mode, allow_focus))
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -638,13 +757,157 @@ async fn start_window_stream(
                     }
                 }
             }
-            let _ = ev_tx.send(InputEvent::ReleaseAllKeys);
+            let _ = ev_tx.send((
+                hwnd_raw,
+                InputEvent::ReleaseAllKeys,
+                primary_window_mode,
+                true,
+            ));
         }
         drop(ev_tx);
         if let Some(handle) = worker {
             let _ = tokio::task::spawn_blocking(move || handle.join()).await;
         }
     });
+
+    let cursor_stop = Arc::new(AtomicBool::new(false));
+    if cursor_enabled {
+        let stop_cur = Arc::clone(&stop);
+        let cstop = Arc::clone(&cursor_stop);
+        let event_tx_cur = event_tx.clone();
+        let popup_map_cur = Arc::clone(&popup_decorated_map);
+        let cursor_task = tokio::task::spawn_blocking(move || {
+            let mut tracker = CursorTracker::new();
+            while !stop_cur.load(Ordering::Relaxed) && !cstop.load(Ordering::Relaxed) {
+                let mut tracked = vec![hwnd_raw];
+                if let Ok(guard) = popup_map_cur.lock() {
+                    tracked.extend(guard.keys().copied());
+                }
+                if let Some(shape) = tracker.poll_if_targeting(Some(target_pid), Some(&tracked))
+                    && event_tx_cur.send(ControlEvent::CursorChanged { shape }).is_err()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        tasks.push(cursor_task);
+    }
+
+    let clipboard_stop = Arc::new(AtomicBool::new(false));
+    let clipboard_watcher = if clipboard_enabled {
+        let (clip_tx, mut clip_rx) = mpsc::unbounded_channel();
+        let watcher = Arc::new(ClipboardWatcher::start(Arc::clone(&clipboard_stop), clip_tx));
+        let stop_clip = Arc::clone(&stop);
+        let cstop = Arc::clone(&clipboard_stop);
+        let event_tx_clip = event_tx.clone();
+        let clip_task = tokio::spawn(async move {
+            while let Some(data) = clip_rx.recv().await {
+                if stop_clip.load(Ordering::Relaxed) || cstop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if event_tx_clip
+                    .send(ControlEvent::ClipboardUpdated { data })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        tasks.push(clip_task);
+        Some(watcher)
+    } else {
+        None
+    };
+
+    let popup_stop = Arc::new(AtomicBool::new(false));
+    let popup_tracker = if popups_enabled {
+        let (pop_tx, mut pop_rx) = mpsc::unbounded_channel();
+        match PopupTracker::start(target_pid, hwnd_raw, Arc::clone(&popup_stop), pop_tx) {
+            Ok(tracker) => {
+                let conn_pop = conn.clone();
+                let stop_pop = Arc::clone(&stop);
+                let pstop = Arc::clone(&popup_stop);
+                let event_tx_pop = event_tx.clone();
+                let popup_map = Arc::clone(&popup_decorated_map);
+                let handles_map = Arc::clone(&popup_handles);
+                let bitrate_kbps = config.bitrate_kbps;
+                let popup_task = tokio::spawn(async move {
+                    while let Some(change) = pop_rx.recv().await {
+                        if stop_pop.load(Ordering::Relaxed) || pstop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        match change {
+                            PopupChange::Opened(info) => {
+                                let pop_hwnd = info.hwnd;
+                                if let Ok(mut m) = popup_map.lock() {
+                                    m.insert(pop_hwnd, info.decorated);
+                                }
+                                if event_tx_pop
+                                    .send(ControlEvent::PopupOpened { popup: info.clone() })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                match start_popup_video_stream(&conn_pop, info, bitrate_kbps).await
+                                {
+                                    Ok(handle) => {
+                                        if let Ok(mut hs) = handles_map.lock()
+                                            && let Some(old) = hs.insert(pop_hwnd, handle)
+                                        {
+                                            old.shutdown();
+                                        }
+                                    }
+                                    Err(err) => {
+                                        debug!(
+                                            hwnd = format_args!("0x{pop_hwnd:x}"),
+                                            ?err,
+                                            "failed to start popup capture stream"
+                                        );
+                                    }
+                                }
+                            }
+                            PopupChange::Updated(info) => {
+                                if let Ok(mut m) = popup_map.lock() {
+                                    m.insert(info.hwnd, info.decorated);
+                                }
+                                if event_tx_pop
+                                    .send(ControlEvent::PopupUpdated { popup: info })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            PopupChange::Closed(pop_hwnd) => {
+                                if let Ok(mut m) = popup_map.lock() {
+                                    m.remove(&pop_hwnd);
+                                }
+                                if let Ok(mut hs) = handles_map.lock()
+                                    && let Some(handle) = hs.remove(&pop_hwnd)
+                                {
+                                    handle.shutdown();
+                                }
+                                if event_tx_pop
+                                    .send(ControlEvent::PopupClosed { hwnd: pop_hwnd })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+                tasks.push(popup_task);
+                Some(tracker)
+            }
+            Err(err) => {
+                warn!(?err, "failed to initialize popup tracker");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let stop_meta = Arc::clone(&stop);
     let event_tx_meta = event_tx.clone();
@@ -696,10 +959,122 @@ async fn start_window_stream(
         stop,
         cap_stop,
         audio_stop,
+        clipboard_stop,
+        popup_stop,
+        cursor_stop,
         slot: slot_stream,
+        popup_decorated_map,
+        popup_handles,
+        clipboard_watcher,
+        _popup_tracker: popup_tracker,
         _guard: guard,
         _audio_mute_guard: audio_mute_guard,
         tasks,
+    })
+}
+
+async fn start_popup_video_stream(
+    conn: &quinn::Connection,
+    info: PopupInfo,
+    host_bitrate_kbps: u32,
+) -> Result<PopupStreamHandle> {
+    let pop_hwnd = info.hwnd;
+    let mode = if info.decorated {
+        CaptureMode::Client
+    } else {
+        CaptureMode::Window
+    };
+    let prefer_pw = !info.decorated;
+    let mut capturer = tokio::task::spawn_blocking(move || {
+        WindowCapturer::start_with_backend(pop_hwnd, mode, 30, prefer_pw)
+    })
+    .await??;
+
+    let mut popup_send = conn.open_uni().await.context("open popup video uni-stream")?;
+    write_popup_stream_header(&mut popup_send, pop_hwnd)
+        .await
+        .context("write popup stream header")?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let slot = Arc::clone(&capturer.slot);
+    let slot_stream = Arc::clone(&slot);
+    let cap_stop = Arc::clone(&capturer.stop);
+    let cap_closed = Arc::clone(&capturer.closed);
+    let stop_enc = Arc::clone(&stop);
+    let bitrate_bps = host_bitrate_kbps.clamp(1_000, 4_000).saturating_mul(1000);
+    let (pkt_tx, mut pkt_rx) = mpsc::channel::<(VideoFrameHeader, Vec<u8>)>(4);
+
+    let enc_handle = tokio::task::spawn_blocking(move || {
+        let mut encoder: Option<MfH264Encoder> = None;
+        let mut seq = 0u64;
+        while !stop_enc.load(Ordering::Relaxed) && !cap_closed.load(Ordering::Relaxed) {
+            let Some(frame) = slot.take_wait(Duration::from_millis(100), &stop_enc, &cap_closed)
+            else {
+                continue;
+            };
+            let enc = match &mut encoder {
+                Some(e) => e,
+                None => match MfH264Encoder::new(frame.width, frame.height, 30, bitrate_bps) {
+                    Ok(e) => encoder.insert(e),
+                    Err(err) => {
+                        debug!(?err, hwnd = format_args!("0x{pop_hwnd:x}"), "popup H264 encoder init failed");
+                        break;
+                    }
+                },
+            };
+            let stride = (frame.width as usize) * 4;
+            match enc.encode_bgra(&frame.bgra, frame.width, frame.height, stride, seq == 0) {
+                Ok(packets) => {
+                    for pkt in packets {
+                        let flags = if pkt.is_keyframe {
+                            VIDEO_FLAG_KEYFRAME
+                        } else {
+                            0
+                        };
+                        let hdr = VideoFrameHeader {
+                            seq,
+                            timestamp_us: pkt.timestamp_us,
+                            width: pkt.width,
+                            height: pkt.height,
+                            flags,
+                            payload_len: pkt.annex_b.len() as u32,
+                        };
+                        seq += 1;
+                        if pkt_tx.blocking_send((hdr, pkt.annex_b)).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    debug!(?err, hwnd = format_args!("0x{pop_hwnd:x}"), "popup H264 encode failed");
+                    encoder = None;
+                }
+            }
+        }
+        capturer.shutdown();
+    });
+
+    let stop_send = Arc::clone(&stop);
+    let send_task = tokio::spawn(async move {
+        while let Some((hdr, payload)) = pkt_rx.recv().await {
+            if stop_send.load(Ordering::Relaxed) {
+                break;
+            }
+            if write_video_frame(&mut popup_send, &hdr, &payload)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        let _ = popup_send.finish();
+    });
+
+    Ok(PopupStreamHandle {
+        stop,
+        cap_stop,
+        slot: slot_stream,
+        tasks: vec![enc_handle, send_task],
     })
 }
 

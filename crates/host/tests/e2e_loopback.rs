@@ -9,7 +9,7 @@ use window_control_host::session::run_server;
 use window_control_host::window_mgr::enable_per_monitor_dpi_awareness;
 use window_control_protocol::{
     AudioCodec, AudioConfig, ControlEvent, ControlRequest, InputEvent, MouseButton,
-    PROTOCOL_VERSION, STREAM_KIND_AUDIO, STREAM_KIND_VIDEO, build_client_config,
+    PROTOCOL_VERSION, RoutedInput, STREAM_KIND_AUDIO, STREAM_KIND_VIDEO, build_client_config,
     build_server_config, install_crypto_provider, load_or_generate_host_cert, read_json_message,
     read_stream_kind, read_video_frame, write_json_message,
 };
@@ -253,6 +253,8 @@ async fn e2e_quic_wgc_h264_loopback() {
                 bitrate_kbps: 256,
                 mute_host: false,
             }),
+            clipboard: Some(false),
+            popups: Some(true),
         },
     )
     .await
@@ -311,7 +313,7 @@ async fn e2e_quic_wgc_h264_loopback() {
             pressed: false,
         },
     ] {
-        write_json_message(&mut input_send, &ev)
+        write_json_message(&mut input_send, &RoutedInput { hwnd: None, event: ev })
             .await
             .expect("send input event");
     }

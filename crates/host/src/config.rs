@@ -41,8 +41,18 @@ pub struct HostConfig {
     pub audio_bitrate_kbps: u32,
     #[serde(default = "default_mute_host_during_stream")]
     pub mute_host_during_stream: bool,
+    #[serde(default = "default_true")]
+    pub clipboard_sync: bool,
+    #[serde(default = "default_true")]
+    pub cursor_sync: bool,
+    #[serde(default = "default_true")]
+    pub popup_mirroring: bool,
     #[serde(default)]
     pub apps: BTreeMap<String, ConfiguredApp>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_audio_enabled() -> bool {
@@ -131,6 +141,9 @@ impl Default for HostConfig {
             audio_codec: AudioCodec::Opus,
             audio_bitrate_kbps: 256,
             mute_host_during_stream: true,
+            clipboard_sync: true,
+            cursor_sync: true,
+            popup_mirroring: true,
             apps: default_apps(),
         }
     }
@@ -210,5 +223,8 @@ bitrate_kbps = 12000
         assert_eq!(parsed.audio_codec, AudioCodec::Opus);
         assert_eq!(parsed.audio_bitrate_kbps, 256);
         assert!(parsed.mute_host_during_stream);
+        assert!(parsed.clipboard_sync);
+        assert!(parsed.cursor_sync);
+        assert!(parsed.popup_mirroring);
     }
 }

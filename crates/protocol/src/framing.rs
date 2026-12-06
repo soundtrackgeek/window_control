@@ -1,4 +1,4 @@
-use crate::messages::{AudioFrameHeader, VideoFrameHeader};
+use crate::messages::{AudioFrameHeader, STREAM_KIND_POPUP_VIDEO, VideoFrameHeader};
 use anyhow::{Context, Result, bail};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -6,6 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const MAX_JSON_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_VIDEO_FRAME_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_AUDIO_FRAME_BYTES: usize = 256 * 1024;
+pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
 
 pub async fn write_stream_kind<W>(writer: &mut W, kind: u8) -> Result<()>
 where
@@ -22,6 +23,26 @@ where
     let mut buf = [0u8; 1];
     reader.read_exact(&mut buf).await?;
     Ok(buf[0])
+}
+
+pub async fn write_popup_stream_header<W>(writer: &mut W, hwnd: u64) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut hdr = [0u8; 9];
+    hdr[0] = STREAM_KIND_POPUP_VIDEO;
+    hdr[1..9].copy_from_slice(&hwnd.to_be_bytes());
+    writer.write_all(&hdr).await?;
+    Ok(())
+}
+
+pub async fn read_popup_stream_hwnd<R>(reader: &mut R) -> Result<u64>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut buf = [0u8; 8];
+    reader.read_exact(&mut buf).await?;
+    Ok(u64::from_be_bytes(buf))
 }
 
 pub async fn write_json_message<W, T>(writer: &mut W, msg: &T) -> Result<()>
@@ -169,6 +190,8 @@ mod tests {
             initial_width: Some(1440),
             initial_height: Some(900),
             audio: Some(AudioConfig::default()),
+            clipboard: Some(true),
+            popups: Some(true),
         };
         write_json_message(&mut tx, &req).await.expect("write");
         let got: ControlRequest = read_json_message(&mut rx).await.expect("read");
@@ -233,5 +256,21 @@ mod tests {
         let (got_sil, got_empty) = read_audio_frame(&mut rx).await.expect("read silence");
         assert_eq!(got_sil, silence_hdr);
         assert!(got_empty.is_empty());
+    }
+
+    #[tokio::test]
+    async fn popup_stream_header_roundtrip() {
+        let (mut tx, mut rx) = tokio::io::duplex(64);
+        write_popup_stream_header(&mut tx, 0x1122_3344_5566_7788)
+            .await
+            .expect("write popup header");
+        assert_eq!(
+            read_stream_kind(&mut rx).await.expect("read kind"),
+            STREAM_KIND_POPUP_VIDEO
+        );
+        assert_eq!(
+            read_popup_stream_hwnd(&mut rx).await.expect("read hwnd"),
+            0x1122_3344_5566_7788
+        );
     }
 }

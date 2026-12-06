@@ -1,3 +1,4 @@
+mod clipboard;
 mod config;
 mod connection;
 mod viewer;
@@ -71,6 +72,10 @@ enum Commands {
         audio_bitrate: Option<u32>,
         #[arg(long, help = "Do not mute host speakers while streaming audio")]
         keep_host_audio: bool,
+        #[arg(long, help = "Disable bidirectional clipboard sync for this session")]
+        no_clipboard: bool,
+        #[arg(long, help = "Disable popup/dialog/menu window mirroring for this session")]
+        no_popups: bool,
     },
     /// List configured apps on the host.
     List,
@@ -185,6 +190,8 @@ fn main() -> Result<()> {
             audio_codec,
             audio_bitrate,
             keep_host_audio,
+            no_clipboard,
+            no_popups,
         } => {
             let (host, token, fp) = resolve_connection_settings(&cli, &cfg_path)?;
             let loaded = ClientConfig::load_if_exists(&cfg_path)?.unwrap_or_default();
@@ -194,6 +201,8 @@ fn main() -> Result<()> {
                 bitrate_kbps: audio_bitrate.unwrap_or(loaded.audio_bitrate_kbps),
                 mute_host: loaded.mute_host_during_stream && !*keep_host_audio,
             };
+            let clipboard_enabled = loaded.clipboard_sync && !*no_clipboard;
+            let popups_enabled = loaded.popup_mirroring && !*no_popups;
             let request = if *hwnd {
                 let parsed = parse_hwnd(target)?;
                 ControlRequest::AttachWindow {
@@ -201,6 +210,8 @@ fn main() -> Result<()> {
                     initial_width: *width,
                     initial_height: *height,
                     audio: Some(audio),
+                    clipboard: Some(clipboard_enabled),
+                    popups: Some(popups_enabled),
                 }
             } else {
                 ControlRequest::AttachApp {
@@ -208,6 +219,8 @@ fn main() -> Result<()> {
                     initial_width: *width,
                     initial_height: *height,
                     audio: Some(audio),
+                    clipboard: Some(clipboard_enabled),
+                    popups: Some(popups_enabled),
                 }
             };
 
@@ -217,7 +230,7 @@ fn main() -> Result<()> {
             let session = rt.block_on(async {
                 let conn = connect_and_auth(&host, &token, fp).await?;
                 maybe_save_tofu(&cfg_path, &conn.observed_fingerprint, &cli);
-                attach_and_start_session(conn, request, proxy).await
+                attach_and_start_session(conn, request, proxy, clipboard_enabled).await
             })?;
 
             // Keep the Tokio runtime guard active while winit pumps the main thread UI loop.

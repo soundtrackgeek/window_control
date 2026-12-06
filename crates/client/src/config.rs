@@ -20,6 +20,10 @@ pub struct ClientConfig {
     pub audio_bitrate_kbps: u32,
     #[serde(default = "default_true")]
     pub mute_host_during_stream: bool,
+    #[serde(default = "default_true")]
+    pub clipboard_sync: bool,
+    #[serde(default = "default_true")]
+    pub popup_mirroring: bool,
 }
 
 fn default_true() -> bool {
@@ -41,6 +45,8 @@ impl Default for ClientConfig {
             audio_codec: AudioCodec::Opus,
             audio_bitrate_kbps: 256,
             mute_host_during_stream: true,
+            clipboard_sync: true,
+            popup_mirroring: true,
         }
     }
 }
@@ -93,5 +99,7 @@ trust_on_first_use = true
         assert_eq!(parsed.audio_codec, AudioCodec::Opus);
         assert_eq!(parsed.audio_bitrate_kbps, 256);
         assert!(parsed.mute_host_during_stream);
+        assert!(parsed.clipboard_sync);
+        assert!(parsed.popup_mirroring);
     }
 }

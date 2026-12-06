@@ -114,6 +114,15 @@ pub struct WindowCapturer {
 
 impl WindowCapturer {
     pub fn start(hwnd_raw: u64, capture_mode: CaptureMode, max_fps: u32) -> Result<Self> {
+        Self::start_with_backend(hwnd_raw, capture_mode, max_fps, false)
+    }
+
+    pub fn start_with_backend(
+        hwnd_raw: u64,
+        capture_mode: CaptureMode,
+        max_fps: u32,
+        prefer_print_window: bool,
+    ) -> Result<Self> {
         let hwnd = hwnd_from_u64(hwnd_raw);
         if !is_window_valid(hwnd) {
             return Err(anyhow!("target HWND 0x{hwnd_raw:x} is not a valid window"));
@@ -135,6 +144,7 @@ impl WindowCapturer {
                     hwnd_raw,
                     capture_mode,
                     max_fps.max(1),
+                    prefer_print_window,
                     slot_bg,
                     stop_bg,
                     closed_bg,
@@ -216,15 +226,22 @@ fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     Err(anyhow!("failed to create D3D11 device (hardware and WARP)"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_capture_loop(
     hwnd_raw: u64,
     capture_mode: CaptureMode,
     max_fps: u32,
+    prefer_print_window: bool,
     slot: Arc<LatestFrameSlot>,
     stop: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     init_tx: mpsc::SyncSender<Result<()>>,
 ) -> Result<()> {
+    if prefer_print_window {
+        let _ = init_tx.send(Ok(()));
+        return run_print_window_loop(hwnd_raw, capture_mode, max_fps, slot, stop, closed);
+    }
+
     MTA_INIT.call_once(|| {
         let _ = unsafe { CoIncrementMTAUsage() };
     });

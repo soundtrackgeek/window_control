@@ -1,12 +1,13 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const ALPN: &[u8] = b"window-control/1";
 pub const DEFAULT_PORT: u16 = 7842;
 
 pub const STREAM_KIND_VIDEO: u8 = 1;
 pub const STREAM_KIND_AUDIO: u8 = 2;
+pub const STREAM_KIND_POPUP_VIDEO: u8 = 3;
 
 pub const VIDEO_FLAG_KEYFRAME: u32 = 1 << 0;
 
@@ -117,6 +118,57 @@ pub struct WindowMetadata {
     pub icon: Option<WindowIcon>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorShape {
+    #[default]
+    Default,
+    Text,
+    Pointer,
+    Crosshair,
+    Wait,
+    Progress,
+    NotAllowed,
+    Move,
+    EwResize,
+    NsResize,
+    NwseResize,
+    NeswResize,
+    Help,
+    Hidden,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClipboardData {
+    Text {
+        text: String,
+    },
+    Dib {
+        #[serde(with = "base64_bytes")]
+        bytes: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PopupInfo {
+    pub hwnd: u64,
+    pub title: String,
+    pub rel_x: i32,
+    pub rel_y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub decorated: bool,
+    pub skip_taskbar: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RoutedInput {
+    #[serde(default)]
+    pub hwnd: Option<u64>,
+    pub event: InputEvent,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlRequest {
@@ -133,6 +185,10 @@ pub enum ControlRequest {
         initial_height: Option<u32>,
         #[serde(default)]
         audio: Option<AudioConfig>,
+        #[serde(default)]
+        clipboard: Option<bool>,
+        #[serde(default)]
+        popups: Option<bool>,
     },
     AttachWindow {
         hwnd: u64,
@@ -140,10 +196,25 @@ pub enum ControlRequest {
         initial_height: Option<u32>,
         #[serde(default)]
         audio: Option<AudioConfig>,
+        #[serde(default)]
+        clipboard: Option<bool>,
+        #[serde(default)]
+        popups: Option<bool>,
     },
     Resize {
         width: u32,
         height: u32,
+    },
+    ClosePopup {
+        hwnd: u64,
+    },
+    ResizePopup {
+        hwnd: u64,
+        width: u32,
+        height: u32,
+    },
+    SetClipboard {
+        data: ClipboardData,
     },
     RequestKeyframe,
     CloseSession {
@@ -176,6 +247,21 @@ pub enum ControlEvent {
         title: String,
         client_width: u32,
         client_height: u32,
+    },
+    PopupOpened {
+        popup: PopupInfo,
+    },
+    PopupUpdated {
+        popup: PopupInfo,
+    },
+    PopupClosed {
+        hwnd: u64,
+    },
+    CursorChanged {
+        shape: CursorShape,
+    },
+    ClipboardUpdated {
+        data: ClipboardData,
     },
     RemoteClosed {
         reason: String,
@@ -367,5 +453,58 @@ mod tests {
         assert_eq!(cfg.codec, AudioCodec::Opus);
         assert_eq!(cfg.bitrate_kbps, 256);
         assert!(cfg.mute_host);
+    }
+
+    #[test]
+    fn milestone3_messages_roundtrip() {
+        let routed = RoutedInput {
+            hwnd: Some(0xABCD),
+            event: InputEvent::Key {
+                scancode: 0x1C,
+                pressed: true,
+            },
+        };
+        let r_json = serde_json::to_string(&routed).expect("serialize routed input");
+        let r_back: RoutedInput = serde_json::from_str(&r_json).expect("deserialize routed input");
+        assert_eq!(r_back, routed);
+
+        // Ensure missing hwnd deserializes cleanly via #[serde(default)].
+        let legacy: RoutedInput =
+            serde_json::from_str(r#"{"event":{"type":"release_all_keys"}}"#).expect("legacy routed");
+        assert_eq!(legacy.hwnd, None);
+        assert_eq!(legacy.event, InputEvent::ReleaseAllKeys);
+
+        let events = [
+            ControlEvent::PopupOpened {
+                popup: PopupInfo {
+                    hwnd: 0x2222,
+                    title: "Copy".into(),
+                    rel_x: 120,
+                    rel_y: 80,
+                    width: 480,
+                    height: 220,
+                    decorated: true,
+                    skip_taskbar: true,
+                },
+            },
+            ControlEvent::CursorChanged {
+                shape: CursorShape::EwResize,
+            },
+            ControlEvent::ClipboardUpdated {
+                data: ClipboardData::Text {
+                    text: "hello 🌍".into(),
+                },
+            },
+            ControlEvent::ClipboardUpdated {
+                data: ClipboardData::Dib {
+                    bytes: vec![40, 0, 0, 0, 1, 2, 3, 4],
+                },
+            },
+        ];
+        for ev in events {
+            let s = serde_json::to_string(&ev).expect("serialize");
+            let p: ControlEvent = serde_json::from_str(&s).expect("deserialize");
+            assert_eq!(p, ev);
+        }
     }
 }

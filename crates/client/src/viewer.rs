@@ -1,18 +1,25 @@
-use crate::connection::{ActiveViewerSession, ClientCommand, ViewerEvent};
+use crate::connection::{
+    ActiveViewerSession, ClientCommand, ViewerEvent, get_or_create_frame_slot,
+};
 use anyhow::{Context, Result};
 use softbuffer::{Context as SoftContext, Surface};
+use std::collections::HashMap;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
-use window_control_protocol::{InputEvent, MouseButton, WindowMetadata};
+use window_control_protocol::{
+    CursorShape, InputEvent, MouseButton, PopupInfo, RoutedInput, WindowMetadata,
+};
 use window_control_video::{DecodedFrame, blit_scaled_xrgb};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::platform::scancode::PhysicalKeyExtScancode;
-use winit::window::{Icon, Window, WindowAttributes, WindowId};
+use winit::platform::windows::WindowAttributesExtWindows;
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::window::{CursorIcon, Icon, Window, WindowAttributes, WindowId, WindowLevel};
 
 pub fn run_viewer(
     event_loop: EventLoop<ViewerEvent>,
@@ -23,12 +30,15 @@ pub fn run_viewer(
     event_loop.run_app(&mut app).context("run winit event loop")
 }
 
-struct ViewerApp {
-    session: ActiveViewerSession,
-    close_remote_on_exit: bool,
-    window: Option<Arc<Window>>,
-    _sb_context: Option<SoftContext<Arc<Window>>>,
-    surface: Option<Surface<Arc<Window>, Arc<Window>>>,
+struct MirroredWindow {
+    // Declare surface before _sb_context before window so Rust drops them in valid order.
+    surface: Surface<Arc<Window>, Arc<Window>>,
+    _sb_context: SoftContext<Arc<Window>>,
+    window: Arc<Window>,
+    remote_hwnd: u64,
+    is_primary: bool,
+    decorated: bool,
+    frame_slot: Arc<Mutex<Option<DecodedFrame>>>,
     last_frame: Option<DecodedFrame>,
     cursor_norm: (f32, f32),
     last_move_sent: Instant,
@@ -36,42 +46,9 @@ struct ViewerApp {
     pending_resize: Option<(u32, u32, Instant)>,
 }
 
-impl ViewerApp {
-    fn new(session: ActiveViewerSession, close_remote_on_exit: bool) -> Self {
-        let initial_w = session.metadata.client_width.max(320);
-        let initial_h = session.metadata.client_height.max(240);
-        Self {
-            session,
-            close_remote_on_exit,
-            window: None,
-            _sb_context: None,
-            surface: None,
-            last_frame: None,
-            cursor_norm: (0.5, 0.5),
-            last_move_sent: Instant::now() - Duration::from_secs(1),
-            last_remote_size: (initial_w, initial_h),
-            pending_resize: None,
-        }
-    }
-
-    fn format_title(&self, remote_title: &str) -> String {
-        format!("{remote_title} [{}]", self.session.host_name)
-    }
-
-    fn make_icon(meta: &WindowMetadata) -> Option<Icon> {
-        let icon = meta.icon.as_ref()?;
-        Icon::from_rgba(icon.rgba.clone(), icon.width, icon.height).ok()
-    }
-
-    fn send_cmd(&self, cmd: ClientCommand) {
-        let _ = self.session.cmd_tx.send(cmd);
-    }
-
+impl MirroredWindow {
     fn update_cursor_norm(&mut self, pos: PhysicalPosition<f64>) -> (f32, f32) {
-        let Some(win) = &self.window else {
-            return self.cursor_norm;
-        };
-        let size = win.inner_size();
+        let size = self.window.inner_size();
         let w = size.width.max(1) as f64;
         let h = size.height.max(1) as f64;
         let nx = (pos.x / w).clamp(0.0, 1.0) as f32;
@@ -80,17 +57,22 @@ impl ViewerApp {
         (nx, ny)
     }
 
+    fn routed_hwnd(&self) -> Option<u64> {
+        if self.is_primary {
+            None
+        } else {
+            Some(self.remote_hwnd)
+        }
+    }
+
     fn render_frame(&mut self) {
-        if let Ok(mut guard) = self.session.latest_frame.lock()
+        if let Ok(mut guard) = self.frame_slot.lock()
             && let Some(fresh) = guard.take()
         {
             self.last_frame = Some(fresh);
         }
 
-        let (Some(win), Some(surface)) = (&self.window, &mut self.surface) else {
-            return;
-        };
-        let size = win.inner_size();
+        let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
             return;
         }
@@ -101,11 +83,11 @@ impl ViewerApp {
             return;
         };
 
-        if let Err(err) = surface.resize(nz_w, nz_h) {
+        if let Err(err) = self.surface.resize(nz_w, nz_h) {
             warn!(?err, "softbuffer resize failed");
             return;
         }
-        let mut buffer = match surface.buffer_mut() {
+        let mut buffer = match self.surface.buffer_mut() {
             Ok(b) => b,
             Err(err) => {
                 warn!(?err, "softbuffer buffer_mut failed");
@@ -132,14 +114,185 @@ impl ViewerApp {
     }
 }
 
+struct ViewerApp {
+    session: ActiveViewerSession,
+    close_remote_on_exit: bool,
+    windows: HashMap<WindowId, MirroredWindow>,
+    remote_to_local: HashMap<u64, WindowId>,
+    primary_id: Option<WindowId>,
+    current_cursor: CursorShape,
+}
+
+impl ViewerApp {
+    fn new(session: ActiveViewerSession, close_remote_on_exit: bool) -> Self {
+        Self {
+            session,
+            close_remote_on_exit,
+            windows: HashMap::new(),
+            remote_to_local: HashMap::new(),
+            primary_id: None,
+            current_cursor: CursorShape::Default,
+        }
+    }
+
+    fn format_title(&self, remote_title: &str) -> String {
+        format!("{remote_title} [{}]", self.session.host_name)
+    }
+
+    fn make_icon(meta: &WindowMetadata) -> Option<Icon> {
+        let icon = meta.icon.as_ref()?;
+        Icon::from_rgba(icon.rgba.clone(), icon.width, icon.height).ok()
+    }
+
+    fn send_cmd(&self, cmd: ClientCommand) {
+        let _ = self.session.cmd_tx.send(cmd);
+    }
+
+    fn apply_cursor(&self, win: &Window) {
+        apply_cursor_to_window(win, self.current_cursor);
+    }
+
+    fn create_mirrored_window(
+        event_loop: &ActiveEventLoop,
+        attrs: WindowAttributes,
+        remote_hwnd: u64,
+        is_primary: bool,
+        decorated: bool,
+        frame_slot: Arc<Mutex<Option<DecodedFrame>>>,
+        remote_size: (u32, u32),
+    ) -> Result<MirroredWindow> {
+        let win = Arc::new(event_loop.create_window(attrs)?);
+        let ctx = SoftContext::new(Arc::clone(&win))
+            .map_err(|e| anyhow::anyhow!("create softbuffer context: {e}"))?;
+        let surface = Surface::new(&ctx, Arc::clone(&win))
+            .map_err(|e| anyhow::anyhow!("create softbuffer surface: {e}"))?;
+
+        Ok(MirroredWindow {
+            surface,
+            _sb_context: ctx,
+            window: win,
+            remote_hwnd,
+            is_primary,
+            decorated,
+            frame_slot,
+            last_frame: None,
+            cursor_norm: (0.5, 0.5),
+            last_move_sent: Instant::now() - Duration::from_secs(1),
+            last_remote_size: remote_size,
+            pending_resize: None,
+        })
+    }
+
+    fn clamp_popup_position(
+        &self,
+        event_loop: &ActiveEventLoop,
+        popup: &PopupInfo,
+    ) -> (i32, i32) {
+        let Some(primary_id) = self.primary_id else {
+            return (100, 100);
+        };
+        let Some(primary) = self.windows.get(&primary_id) else {
+            return (100, 100);
+        };
+        let (base_x, base_y) = primary
+            .window
+            .inner_position()
+            .or_else(|_| primary.window.outer_position())
+            .map(|p| (p.x, p.y))
+            .unwrap_or((100, 100));
+
+        let mut px = base_x + popup.rel_x;
+        let mut py = base_y + popup.rel_y;
+
+        if let Some(mon) = primary
+            .window
+            .current_monitor()
+            .or_else(|| event_loop.primary_monitor())
+        {
+            let mpos = mon.position();
+            let msize = mon.size();
+            let max_x = (mpos.x + msize.width as i32 - popup.width as i32).max(mpos.x);
+            let max_y = (mpos.y + msize.height as i32 - popup.height as i32).max(mpos.y);
+            px = px.clamp(mpos.x, max_x);
+            py = py.clamp(mpos.y, max_y);
+        }
+        (px, py)
+    }
+
+    fn open_or_replace_popup(&mut self, event_loop: &ActiveEventLoop, popup: PopupInfo) {
+        if let Some(old_id) = self.remote_to_local.remove(&popup.hwnd) {
+            self.windows.remove(&old_id);
+        }
+
+        let w = popup.width.max(24);
+        let h = popup.height.max(16);
+        let (px, py) = self.clamp_popup_position(event_loop, &popup);
+
+        let mut attrs = WindowAttributes::default()
+            .with_title(popup.title.clone())
+            .with_inner_size(PhysicalSize::new(w, h))
+            .with_position(PhysicalPosition::new(px, py))
+            .with_resizable(popup.decorated)
+            .with_decorations(popup.decorated)
+            .with_skip_taskbar(popup.skip_taskbar);
+
+        if !popup.decorated {
+            attrs = attrs
+                .with_active(false)
+                .with_window_level(WindowLevel::AlwaysOnTop);
+        }
+        if let Some(pid) = self.primary_id
+            && let Some(primary) = self.windows.get(&pid)
+            && let Some(owner_hwnd) = native_hwnd(&primary.window)
+        {
+            attrs = attrs.with_owner_window(owner_hwnd);
+        }
+
+        let slot = get_or_create_frame_slot(&self.session.popup_frame_slots, popup.hwnd);
+        match Self::create_mirrored_window(
+            event_loop,
+            attrs,
+            popup.hwnd,
+            false,
+            popup.decorated,
+            slot,
+            (w, h),
+        ) {
+            Ok(mw) => {
+                self.apply_cursor(&mw.window);
+                let id = mw.window.id();
+                self.remote_to_local.insert(popup.hwnd, id);
+                self.windows.insert(id, mw);
+            }
+            Err(err) => {
+                warn!(
+                    hwnd = format_args!("0x{:x}", popup.hwnd),
+                    ?err,
+                    "failed to create local popup window"
+                );
+            }
+        }
+    }
+
+    fn close_local_popup(&mut self, remote_hwnd: u64) {
+        if let Some(id) = self.remote_to_local.remove(&remote_hwnd) {
+            self.windows.remove(&id);
+        }
+        if let Ok(mut slots) = self.session.popup_frame_slots.lock() {
+            slots.remove(&remote_hwnd);
+        }
+    }
+}
+
 impl ApplicationHandler<ViewerEvent> for ViewerApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if self.primary_id.is_some() {
             return;
         }
 
         let mut target_w = self.session.metadata.client_width.max(320);
         let mut target_h = self.session.metadata.client_height.max(240);
+        let remote_size = (target_w, target_h);
         if let Some(mon) = event_loop.primary_monitor() {
             let mon_size = mon.size();
             let max_w = ((mon_size.width as f64) * 0.92) as u32;
@@ -157,38 +310,31 @@ impl ApplicationHandler<ViewerEvent> for ViewerApp {
             attrs = attrs.with_window_icon(Some(icon));
         }
 
-        let win = match event_loop.create_window(attrs) {
-            Ok(w) => Arc::new(w),
+        let remote_hwnd = self.session.metadata.hwnd;
+        let mw = match Self::create_mirrored_window(
+            event_loop,
+            attrs,
+            remote_hwnd,
+            true,
+            true,
+            Arc::clone(&self.session.latest_frame),
+            remote_size,
+        ) {
+            Ok(w) => w,
             Err(err) => {
-                warn!(?err, "failed to create viewer window");
+                warn!(?err, "failed to create primary viewer window");
                 event_loop.exit();
                 return;
             }
         };
 
-        let ctx = match SoftContext::new(Arc::clone(&win)) {
-            Ok(c) => c,
-            Err(err) => {
-                warn!(?err, "failed to create softbuffer context");
-                event_loop.exit();
-                return;
-            }
-        };
-        let surface = match Surface::new(&ctx, Arc::clone(&win)) {
-            Ok(s) => s,
-            Err(err) => {
-                warn!(?err, "failed to create softbuffer surface");
-                event_loop.exit();
-                return;
-            }
-        };
+        self.apply_cursor(&mw.window);
+        let id = mw.window.id();
+        self.primary_id = Some(id);
+        self.remote_to_local.insert(remote_hwnd, id);
+        self.windows.insert(id, mw);
 
-        self.window = Some(win);
-        self._sb_context = Some(ctx);
-        self.surface = Some(surface);
-
-        // Sync remote size if client window had to clamp to laptop screen.
-        if (target_w, target_h) != self.last_remote_size {
+        if (target_w, target_h) != remote_size {
             self.send_cmd(ClientCommand::Resize {
                 width: target_w,
                 height: target_h,
@@ -198,9 +344,11 @@ impl ApplicationHandler<ViewerEvent> for ViewerApp {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: ViewerEvent) {
         match event {
-            ViewerEvent::FrameReady => {
-                if let Some(win) = &self.window {
-                    win.request_redraw();
+            ViewerEvent::FrameReady { hwnd } => {
+                if let Some(&id) = self.remote_to_local.get(&hwnd)
+                    && let Some(mw) = self.windows.get(&id)
+                {
+                    mw.window.request_redraw();
                 }
             }
             ViewerEvent::MetadataUpdated {
@@ -208,13 +356,55 @@ impl ApplicationHandler<ViewerEvent> for ViewerApp {
                 client_width,
                 client_height,
             } => {
-                self.last_remote_size = (client_width, client_height);
-                if let Some(win) = &self.window {
-                    win.set_title(&self.format_title(&title));
+                let formatted = self.format_title(&title);
+                if let Some(pid) = self.primary_id
+                    && let Some(mw) = self.windows.get_mut(&pid)
+                {
+                    mw.last_remote_size = (client_width, client_height);
+                    mw.window.set_title(&formatted);
+                }
+            }
+            ViewerEvent::PopupOpened { popup } => {
+                self.open_or_replace_popup(event_loop, popup);
+            }
+            ViewerEvent::PopupUpdated { popup } => {
+                let clamped = if !popup.decorated {
+                    Some(self.clamp_popup_position(event_loop, &popup))
+                } else {
+                    None
+                };
+                if let Some(&id) = self.remote_to_local.get(&popup.hwnd)
+                    && let Some(mw) = self.windows.get_mut(&id)
+                {
+                    if popup.decorated {
+                        mw.window.set_title(&popup.title);
+                    }
+                    if let Some((px, py)) = clamped {
+                        mw.window.set_outer_position(PhysicalPosition::new(px, py));
+                    }
+                    let new_size = (popup.width.max(24), popup.height.max(16));
+                    if mw.last_remote_size != new_size {
+                        mw.last_remote_size = new_size;
+                        let _ = mw
+                            .window
+                            .request_inner_size(PhysicalSize::new(new_size.0, new_size.1));
+                    }
+                }
+            }
+            ViewerEvent::PopupClosed { hwnd } => {
+                self.close_local_popup(hwnd);
+            }
+            ViewerEvent::CursorChanged { shape } => {
+                self.current_cursor = shape;
+                for mw in self.windows.values() {
+                    apply_cursor_to_window(&mw.window, shape);
                 }
             }
             ViewerEvent::Disconnected { reason } => {
                 info!(%reason, "remote session disconnected");
+                self.windows.clear();
+                self.remote_to_local.clear();
+                self.primary_id = None;
                 event_loop.exit();
             }
         }
@@ -223,19 +413,33 @@ impl ApplicationHandler<ViewerEvent> for ViewerApp {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
         match event {
             WindowEvent::RedrawRequested => {
-                self.render_frame();
+                if let Some(mw) = self.windows.get_mut(&window_id) {
+                    mw.render_frame();
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let (nx, ny) = self.update_cursor_norm(position);
-                let now = Instant::now();
-                if now.saturating_duration_since(self.last_move_sent) >= Duration::from_millis(8) {
-                    self.last_move_sent = now;
-                    self.send_cmd(ClientCommand::Input(InputEvent::MouseMove { nx, ny }));
+                let msg = if let Some(mw) = self.windows.get_mut(&window_id) {
+                    let (nx, ny) = mw.update_cursor_norm(position);
+                    let now = Instant::now();
+                    if now.saturating_duration_since(mw.last_move_sent) >= Duration::from_millis(8) {
+                        mw.last_move_sent = now;
+                        Some(RoutedInput {
+                            hwnd: mw.routed_hwnd(),
+                            event: InputEvent::MouseMove { nx, ny },
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(routed) = msg {
+                    self.send_cmd(ClientCommand::Input(routed));
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -247,13 +451,18 @@ impl ApplicationHandler<ViewerEvent> for ViewerApp {
                     WinitMouseButton::Forward => Some(MouseButton::X2),
                     _ => None,
                 };
-                if let Some(btn) = mapped {
-                    let (nx, ny) = self.cursor_norm;
-                    self.send_cmd(ClientCommand::Input(InputEvent::MouseButton {
-                        button: btn,
-                        pressed: state == ElementState::Pressed,
-                        nx,
-                        ny,
+                if let Some(btn) = mapped
+                    && let Some(mw) = self.windows.get(&window_id)
+                {
+                    let (nx, ny) = mw.cursor_norm;
+                    self.send_cmd(ClientCommand::Input(RoutedInput {
+                        hwnd: mw.routed_hwnd(),
+                        event: InputEvent::MouseButton {
+                            button: btn,
+                            pressed: state == ElementState::Pressed,
+                            nx,
+                            ny,
+                        },
                     }));
                 }
             }
@@ -266,71 +475,163 @@ impl ApplicationHandler<ViewerEvent> for ViewerApp {
                         ((pos.x * 3.0).round() as i32, (pos.y * 3.0).round() as i32)
                     }
                 };
-                if dx != 0 || dy != 0 {
-                    let (nx, ny) = self.cursor_norm;
-                    self.send_cmd(ClientCommand::Input(InputEvent::MouseWheel {
-                        delta_x: dx,
-                        delta_y: dy,
-                        nx,
-                        ny,
+                if (dx != 0 || dy != 0)
+                    && let Some(mw) = self.windows.get(&window_id)
+                {
+                    let (nx, ny) = mw.cursor_norm;
+                    self.send_cmd(ClientCommand::Input(RoutedInput {
+                        hwnd: mw.routed_hwnd(),
+                        event: InputEvent::MouseWheel {
+                            delta_x: dx,
+                            delta_y: dy,
+                            nx,
+                            ny,
+                        },
                     }));
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                if let Some(scancode) = event.physical_key.to_scancode() {
-                    self.send_cmd(ClientCommand::Input(InputEvent::Key {
-                        scancode,
-                        pressed: event.state == ElementState::Pressed,
+                if let Some(scancode) = event.physical_key.to_scancode()
+                    && let Some(mw) = self.windows.get(&window_id)
+                {
+                    self.send_cmd(ClientCommand::Input(RoutedInput {
+                        hwnd: mw.routed_hwnd(),
+                        event: InputEvent::Key {
+                            scancode,
+                            pressed: event.state == ElementState::Pressed,
+                        },
                     }));
                 }
             }
             WindowEvent::Focused(focused) => {
-                if !focused {
-                    self.send_cmd(ClientCommand::Input(InputEvent::ReleaseAllKeys));
+                if let Some(mw) = self.windows.get(&window_id) {
+                    let target = mw.routed_hwnd();
+                    if !focused {
+                        self.send_cmd(ClientCommand::Input(RoutedInput {
+                            hwnd: target,
+                            event: InputEvent::ReleaseAllKeys,
+                        }));
+                    }
+                    self.send_cmd(ClientCommand::Input(RoutedInput {
+                        hwnd: target,
+                        event: InputEvent::FocusChanged { focused },
+                    }));
                 }
-                self.send_cmd(ClientCommand::Input(InputEvent::FocusChanged { focused }));
             }
             WindowEvent::Resized(new_size) => {
-                if new_size.width >= 64
-                    && new_size.height >= 64
-                    && (new_size.width, new_size.height) != self.last_remote_size
-                {
-                    self.pending_resize = Some((
-                        new_size.width,
-                        new_size.height,
-                        Instant::now() + Duration::from_millis(120),
-                    ));
-                }
-                if let Some(win) = &self.window {
-                    win.request_redraw();
+                if let Some(mw) = self.windows.get_mut(&window_id) {
+                    if new_size.width >= 64
+                        && new_size.height >= 64
+                        && (mw.is_primary || mw.decorated)
+                        && (new_size.width, new_size.height) != mw.last_remote_size
+                    {
+                        mw.pending_resize = Some((
+                            new_size.width,
+                            new_size.height,
+                            Instant::now() + Duration::from_millis(120),
+                        ));
+                    }
+                    mw.window.request_redraw();
                 }
             }
             WindowEvent::CloseRequested => {
-                self.send_cmd(ClientCommand::Close {
-                    close_remote_window: self.close_remote_on_exit,
-                });
-                event_loop.exit();
+                let info = self
+                    .windows
+                    .get(&window_id)
+                    .map(|mw| (mw.is_primary, mw.remote_hwnd));
+                match info {
+                    Some((true, _)) => {
+                        self.windows.clear();
+                        self.remote_to_local.clear();
+                        self.primary_id = None;
+                        self.send_cmd(ClientCommand::Close {
+                            close_remote_window: self.close_remote_on_exit,
+                        });
+                        event_loop.exit();
+                    }
+                    Some((false, remote_hwnd)) => {
+                        self.close_local_popup(remote_hwnd);
+                        self.send_cmd(ClientCommand::ClosePopup { hwnd: remote_hwnd });
+                    }
+                    None => {}
+                }
             }
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some((w, h, deadline)) = self.pending_resize {
-            let now = Instant::now();
-            if now >= deadline {
-                self.pending_resize = None;
-                self.last_remote_size = (w, h);
-                self.send_cmd(ClientCommand::Resize {
-                    width: w,
-                    height: h,
-                });
-                event_loop.set_control_flow(ControlFlow::Wait);
-            } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+        let now = Instant::now();
+        let mut cmds: Vec<ClientCommand> = Vec::new();
+        let mut earliest: Option<Instant> = None;
+
+        for mw in self.windows.values_mut() {
+            if let Some((w, h, deadline)) = mw.pending_resize {
+                if now >= deadline {
+                    mw.pending_resize = None;
+                    mw.last_remote_size = (w, h);
+                    if mw.is_primary {
+                        cmds.push(ClientCommand::Resize {
+                            width: w,
+                            height: h,
+                        });
+                    } else if mw.decorated {
+                        cmds.push(ClientCommand::ResizePopup {
+                            hwnd: mw.remote_hwnd,
+                            width: w,
+                            height: h,
+                        });
+                    }
+                } else {
+                    earliest = Some(match earliest {
+                        Some(prev) => prev.min(deadline),
+                        None => deadline,
+                    });
+                }
             }
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+
+        for cmd in cmds {
+            self.send_cmd(cmd);
+        }
+
+        match earliest {
+            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
+    }
+}
+
+fn native_hwnd(win: &Window) -> Option<isize> {
+    let handle = win.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
+}
+
+fn apply_cursor_to_window(win: &Window, shape: CursorShape) {
+    match shape {
+        CursorShape::Hidden => win.set_cursor_visible(false),
+        visible => {
+            win.set_cursor_visible(true);
+            let icon = match visible {
+                CursorShape::Default => CursorIcon::Default,
+                CursorShape::Text => CursorIcon::Text,
+                CursorShape::Pointer => CursorIcon::Pointer,
+                CursorShape::Crosshair => CursorIcon::Crosshair,
+                CursorShape::Wait => CursorIcon::Wait,
+                CursorShape::Progress => CursorIcon::Progress,
+                CursorShape::NotAllowed => CursorIcon::NotAllowed,
+                CursorShape::Move => CursorIcon::Move,
+                CursorShape::EwResize => CursorIcon::EwResize,
+                CursorShape::NsResize => CursorIcon::NsResize,
+                CursorShape::NwseResize => CursorIcon::NwseResize,
+                CursorShape::NeswResize => CursorIcon::NeswResize,
+                CursorShape::Help => CursorIcon::Help,
+                CursorShape::Hidden => CursorIcon::Default,
+            };
+            win.set_cursor(icon);
         }
     }
 }
