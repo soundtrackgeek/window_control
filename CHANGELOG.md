@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-06
+
+### Added
+
+- Added GUI-subsystem (`#![windows_subsystem = "windows"]`) companion binaries `window-controlw.exe` (`crates/client/src/bin/window-controlw.rs`) and `window-control-hostw.exe` (`crates/host/src/bin/window-control-hostw.rs`) sharing CLI logic via `cli.rs`, logging silently to `%APPDATA%\window-control\client.log` / `host.log` without spawning console windows.
+- Added client system tray launcher (`crates/client/src/tray.rs`, `window-control tray`) showing connection/version status, live configured app status (`●`/`○`), `Open Windows` submenu, one-click Start Menu shortcut generation, and integrated Client/Host Git update controls.
+- Added host notification-area tray icon (`crates/host/src/tray.rs`, enabled by default on `window-control-hostw.exe serve` or with `--tray`) featuring `Check for Updates`, `Update & Restart Host (from Git)`, `Copy Pairing Command`, `Open Config & Logs Folder`, and `Quit Host`.
+- Added pure-Rust 32-bit BGRA `.ico` encoder (`crates/protocol/src/icon.rs`) and Win32 COM `.lnk` shortcut generator (`crates/client/src/shortcuts.rs`, `window-control create-shortcuts [--dir] [--desktop] [--app]`) that pulls configured app icons (`GetAppIcons` / `AppIcons`), sets `PKEY_AppUserModel_ID` (`WindowControl.App.<app_id>`), and applies matching `SetCurrentProcessExplicitAppUserModelID` before `EventLoop::build()` so streamed apps pin and group as independent taskbar icons.
+- Added interactive Session-1 Task Scheduler logon auto-start support (`crates/protocol/src/autostart.rs` using UTF-16LE BOM Task 1.2 XML) via `install-autostart`, `uninstall-autostart`, and `autostart-status` on both `window-control-host` (`\WindowControlHost`) and `window-control` (`\WindowControlTray`).
+- Added Git-based self-updater (`crates/protocol/src/updater.rs`, `crates/protocol/build.rs` compile-time `GIT_COMMIT`/`APP_VERSION` metadata, `window-control-host update`, and `window-control update [--check] [--host] [--all] [--clone] [--restart-tray]`) supporting safe live `.exe` `.old` rename-and-swap with rollback, startup `.old` cleanup, host speaker mute restoration prior to update restart, and remote host updates (`CheckUpdate` / `TriggerUpdate`).
+- Added backwards-compatible `#[serde(default)]` `repo_dir`, `git_repo_url`, `git_branch` (Host & Client) and `auto_check_updates` (Client) configuration keys, plus unit tests covering `.ico` encoding/`LoadImageW` loading, `.lnk` `AppUserModelID` roundtrips, Task Scheduler XML generation, updater repo/cleanup helpers, and protocol v4 messages.
+
+### Changed
+
+- Bumped workspace crate versions to `0.4.0` and wire `PROTOCOL_VERSION` from `3` to `4` (extending `ControlEvent::Welcome` with `host_version`/`host_commit` and adding `GetAppIcons`/`AppIcons`, `CheckUpdate`/`UpdateStatus`, and `TriggerUpdate`/`UpdateResult`).
+- Downscaled oversized extracted window/EXE icons to `48x48` instead of `32x32` in `window_mgr.rs` for sharper HiDPI taskbar/shortcut icons, and updated `e2e_quic_wgc_h264_loopback` to assert `Welcome` version fields and `GetAppIcons`.
+
 ## [0.3.0] - 2026-12-06
 
 ### Added

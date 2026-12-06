@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use window_control_protocol::{AudioCodec, DEFAULT_PORT};
+use window_control_protocol::{
+    AudioCodec, DEFAULT_GIT_BRANCH, DEFAULT_GIT_REPO_URL, DEFAULT_PORT,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +50,12 @@ pub struct HostConfig {
     #[serde(default = "default_true")]
     pub popup_mirroring: bool,
     #[serde(default)]
+    pub repo_dir: Option<PathBuf>,
+    #[serde(default = "default_git_repo_url")]
+    pub git_repo_url: String,
+    #[serde(default = "default_git_branch")]
+    pub git_branch: String,
+    #[serde(default)]
     pub apps: BTreeMap<String, ConfiguredApp>,
 }
 
@@ -65,6 +73,14 @@ fn default_audio_bitrate_kbps() -> u32 {
 
 fn default_mute_host_during_stream() -> bool {
     true
+}
+
+fn default_git_repo_url() -> String {
+    DEFAULT_GIT_REPO_URL.to_string()
+}
+
+fn default_git_branch() -> String {
+    DEFAULT_GIT_BRANCH.to_string()
 }
 
 pub fn default_config_dir() -> PathBuf {
@@ -144,6 +160,9 @@ impl Default for HostConfig {
             clipboard_sync: true,
             cursor_sync: true,
             popup_mirroring: true,
+            repo_dir: None,
+            git_repo_url: default_git_repo_url(),
+            git_branch: default_git_branch(),
             apps: default_apps(),
         }
     }
@@ -226,5 +245,8 @@ bitrate_kbps = 12000
         assert!(parsed.clipboard_sync);
         assert!(parsed.cursor_sync);
         assert!(parsed.popup_mirroring);
+        assert_eq!(parsed.repo_dir, None);
+        assert_eq!(parsed.git_repo_url, DEFAULT_GIT_REPO_URL);
+        assert_eq!(parsed.git_branch, DEFAULT_GIT_BRANCH);
     }
 }

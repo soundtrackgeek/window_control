@@ -8,24 +8,80 @@ use crate::input::{InputInjector, focus_window};
 use crate::popup_tracker::{PopupChange, PopupTracker};
 use crate::screensaver::{ScreensaverGuard, ScreensaverManager};
 use crate::window_mgr::{
-    attach_or_launch_app, close_window, find_window_for_exe, get_window_cloaked,
+    attach_or_launch_app, close_window, extract_app_icon, find_window_for_exe, get_window_cloaked,
     get_window_metadata, hwnd_from_u64, hwnd_to_u64, is_window_responsive, is_window_valid,
     list_windows, resize_client_area,
 };
 use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use window_control_protocol::{
-    AppEntry, AudioConfig, ControlEvent, ControlRequest, InputEvent, PROTOCOL_VERSION, PopupInfo,
-    RoutedInput, STREAM_KIND_AUDIO, STREAM_KIND_VIDEO, VIDEO_FLAG_KEYFRAME, VideoFrameHeader,
-    read_json_message, write_audio_frame, write_json_message, write_popup_stream_header,
-    write_stream_kind, write_video_frame,
+    APP_VERSION, AppEntry, AppIconEntry, AudioConfig, ControlEvent, ControlRequest, GIT_COMMIT,
+    HOST_UPDATE_TARGET, InputEvent, PROTOCOL_VERSION, PopupInfo, RoutedInput, STREAM_KIND_AUDIO,
+    STREAM_KIND_VIDEO, VIDEO_FLAG_KEYFRAME, VideoFrameHeader, apply_git_update, check_git_update,
+    detect_repo_dir, ensure_repo_dir, read_json_message, write_audio_frame, write_json_message,
+    write_popup_stream_header, write_stream_kind, write_video_frame,
 };
 use window_control_video::MfH264Encoder;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerExitReason {
+    Shutdown,
+    RestartAfterUpdate,
+}
+
+pub struct ShutdownControl {
+    pub startup_exe: PathBuf,
+    notify: tokio::sync::Notify,
+    reason: Mutex<Option<ServerExitReason>>,
+    pub update_in_progress: AtomicBool,
+}
+
+impl ShutdownControl {
+    pub fn new(startup_exe: PathBuf) -> Self {
+        Self {
+            startup_exe,
+            notify: tokio::sync::Notify::new(),
+            reason: Mutex::new(None),
+            update_in_progress: AtomicBool::new(false),
+        }
+    }
+
+    pub fn request_shutdown(&self) {
+        if let Ok(mut guard) = self.reason.lock()
+            && guard.is_none()
+        {
+            *guard = Some(ServerExitReason::Shutdown);
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub fn request_restart(&self) {
+        if let Ok(mut guard) = self.reason.lock() {
+            *guard = Some(ServerExitReason::RestartAfterUpdate);
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub fn current_reason(&self) -> Option<ServerExitReason> {
+        self.reason.lock().ok().and_then(|g| *g)
+    }
+
+    pub async fn wait_for_exit(&self) -> ServerExitReason {
+        loop {
+            let notified = self.notify.notified();
+            if let Some(reason) = self.current_reason() {
+                return reason;
+            }
+            notified.await;
+        }
+    }
+}
 
 pub async fn run_server(endpoint: quinn::Endpoint, config: Arc<HostConfig>) -> Result<()> {
     run_server_with_mute(endpoint, AudioMuteManager::new(), config).await
@@ -36,27 +92,59 @@ pub async fn run_server_with_mute(
     audio_mute: Arc<AudioMuteManager>,
     config: Arc<HostConfig>,
 ) -> Result<()> {
-    let screensaver = ScreensaverManager::new();
-    while let Some(incoming) = endpoint.accept().await {
-        let cfg = Arc::clone(&config);
-        let ss = Arc::clone(&screensaver);
-        let am = Arc::clone(&audio_mute);
-        tokio::spawn(async move {
-            match incoming.await {
-                Ok(conn) => {
-                    let remote = conn.remote_address();
-                    info!(%remote, "QUIC client connected");
-                    if let Err(err) = handle_connection(conn, cfg, ss, am).await {
-                        warn!(%remote, ?err, "session ended with error");
-                    }
-                }
-                Err(err) => {
-                    warn!(?err, "failed incoming QUIC handshake");
-                }
-            }
-        });
-    }
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("window-control-host.exe"));
+    let shutdown = Arc::new(ShutdownControl::new(exe));
+    let _ = run_server_with_control(endpoint, audio_mute, config, shutdown).await?;
     Ok(())
+}
+
+pub async fn run_server_with_control(
+    endpoint: quinn::Endpoint,
+    audio_mute: Arc<AudioMuteManager>,
+    config: Arc<HostConfig>,
+    shutdown: Arc<ShutdownControl>,
+) -> Result<ServerExitReason> {
+    let screensaver = ScreensaverManager::new();
+    let mut conns = tokio::task::JoinSet::new();
+
+    let exit_reason = loop {
+        tokio::select! {
+            reason = shutdown.wait_for_exit() => {
+                break reason;
+            }
+            incoming_opt = endpoint.accept() => {
+                let Some(incoming) = incoming_opt else {
+                    break shutdown.current_reason().unwrap_or(ServerExitReason::Shutdown);
+                };
+                let cfg = Arc::clone(&config);
+                let ss = Arc::clone(&screensaver);
+                let am = Arc::clone(&audio_mute);
+                let sd = Arc::clone(&shutdown);
+                conns.spawn(async move {
+                    match incoming.await {
+                        Ok(conn) => {
+                            let remote = conn.remote_address();
+                            info!(%remote, "QUIC client connected");
+                            if let Err(err) = handle_connection(conn, cfg, ss, am, sd).await {
+                                warn!(%remote, ?err, "session ended with error");
+                            }
+                        }
+                        Err(err) => {
+                            warn!(?err, "failed incoming QUIC handshake");
+                        }
+                    }
+                });
+            }
+        }
+        while conns.try_join_next().is_some() {}
+    };
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
+    conns.abort_all();
+    Ok(exit_reason)
 }
 
 struct PopupStreamHandle {
@@ -121,6 +209,7 @@ async fn handle_connection(
     config: Arc<HostConfig>,
     screensaver: Arc<ScreensaverManager>,
     audio_mute: Arc<AudioMuteManager>,
+    shutdown: Arc<ShutdownControl>,
 ) -> Result<()> {
     let (mut ctrl_send, mut ctrl_recv) = conn
         .accept_bi()
@@ -166,6 +255,8 @@ async fn handle_connection(
                 &ControlEvent::Welcome {
                     protocol_version: PROTOCOL_VERSION,
                     host_name,
+                    host_version: Some(APP_VERSION.to_string()),
+                    host_commit: Some(GIT_COMMIT.to_string()),
                 },
             )
             .await?;
@@ -194,11 +285,17 @@ async fn handle_connection(
     let mut active: Option<ActiveStream> = None;
 
     loop {
-        let req: ControlRequest = match read_json_message(&mut ctrl_recv).await {
-            Ok(req) => req,
-            Err(err) => {
-                debug!(?err, "control stream closed");
+        let req: ControlRequest = tokio::select! {
+            _ = shutdown.wait_for_exit() => {
+                debug!("host shutdown signaled, closing client control loop");
                 break;
+            }
+            res = read_json_message(&mut ctrl_recv) => match res {
+                Ok(req) => req,
+                Err(err) => {
+                    debug!(?err, "control stream closed");
+                    break;
+                }
             }
         };
 
@@ -398,6 +495,109 @@ async fn handle_connection(
                 }
                 break;
             }
+            ControlRequest::GetAppIcons => {
+                let apps_snapshot: Vec<(String, String, String)> = config
+                    .apps
+                    .iter()
+                    .map(|(id, app)| (id.clone(), app.name.clone(), app.exe.clone()))
+                    .collect();
+                let icons = tokio::task::spawn_blocking(move || {
+                    apps_snapshot
+                        .into_iter()
+                        .map(|(id, name, exe)| AppIconEntry {
+                            id,
+                            name,
+                            icon: extract_exe_or_window_icon(&exe),
+                        })
+                        .collect()
+                })
+                .await
+                .unwrap_or_default();
+                let _ = event_tx.send(ControlEvent::AppIcons { apps: icons });
+            }
+            ControlRequest::CheckUpdate => {
+                let repo_cfg = config.repo_dir.clone();
+                let branch = config.git_branch.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let Some(repo) = detect_repo_dir(repo_cfg.as_deref()) else {
+                        anyhow::bail!(
+                            "window_control Git repository not found on host; configure `repo_dir` in host.toml or trigger update with clone"
+                        );
+                    };
+                    check_git_update(&repo, &branch)
+                })
+                .await;
+                match outcome {
+                    Ok(Ok(status)) => {
+                        let _ = event_tx.send(ControlEvent::UpdateStatus { status });
+                    }
+                    Ok(Err(err)) => {
+                        let _ = event_tx.send(ControlEvent::Error {
+                            message: format!("{err:#}"),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(ControlEvent::Error {
+                            message: format!("update check panicked: {err}"),
+                        });
+                    }
+                }
+            }
+            ControlRequest::TriggerUpdate { force } => {
+                if shutdown
+                    .update_in_progress
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    let _ = event_tx.send(ControlEvent::Error {
+                        message: "host update is already in progress".into(),
+                    });
+                    continue;
+                }
+                if let Some(prev) = active.take() {
+                    prev.shutdown();
+                }
+
+                let repo_cfg = config.repo_dir.clone();
+                let repo_url = config.git_repo_url.clone();
+                let branch = config.git_branch.clone();
+                let startup_exe = shutdown.startup_exe.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let repo = ensure_repo_dir(repo_cfg.as_deref(), &repo_url, &branch, true)?;
+                    apply_git_update(&repo, &branch, &HOST_UPDATE_TARGET, &startup_exe, force)
+                })
+                .await;
+
+                match outcome {
+                    Ok(Ok(mut result)) => {
+                        let will_restart = result.updated;
+                        if will_restart {
+                            result.restarting = true;
+                        } else {
+                            shutdown.update_in_progress.store(false, Ordering::SeqCst);
+                        }
+                        let _ = event_tx.send(ControlEvent::UpdateResult { result });
+                        if will_restart {
+                            // Give writer_task time to flush UpdateResult onto QUIC before closing.
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            shutdown.request_restart();
+                            break;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        shutdown.update_in_progress.store(false, Ordering::SeqCst);
+                        let _ = event_tx.send(ControlEvent::Error {
+                            message: format!("{err:#}"),
+                        });
+                    }
+                    Err(err) => {
+                        shutdown.update_in_progress.store(false, Ordering::SeqCst);
+                        let _ = event_tx.send(ControlEvent::Error {
+                            message: format!("host update task panicked: {err}"),
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -407,6 +607,10 @@ async fn handle_connection(
     drop(event_tx);
     let _ = writer_task.await;
     Ok(())
+}
+
+fn extract_exe_or_window_icon(exe_path: &str) -> Option<window_control_protocol::WindowIcon> {
+    extract_app_icon(exe_path)
 }
 
 fn resolve_audio_config(config: &HostConfig, requested: Option<AudioConfig>) -> Option<AudioConfig> {

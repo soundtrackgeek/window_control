@@ -1,9 +1,16 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const GIT_COMMIT: &str = env!("WC_GIT_COMMIT");
+pub const GIT_FULL_COMMIT: &str = env!("WC_GIT_FULL_COMMIT");
 pub const ALPN: &[u8] = b"window-control/1";
 pub const DEFAULT_PORT: u16 = 7842;
+
+pub fn version_display() -> String {
+    format!("v{APP_VERSION} ({GIT_COMMIT})")
+}
 
 pub const STREAM_KIND_VIDEO: u8 = 1;
 pub const STREAM_KIND_AUDIO: u8 = 2;
@@ -106,6 +113,37 @@ pub struct WindowIcon {
     pub height: u32,
     #[serde(with = "base64_bytes")]
     pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppIconEntry {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<WindowIcon>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatus {
+    pub current_version: String,
+    pub current_commit: String,
+    pub local_head: String,
+    pub remote_head: String,
+    pub branch: String,
+    pub commits_behind: u32,
+    pub update_available: bool,
+    pub dirty_worktree: bool,
+    pub repo_dir: String,
+    #[serde(default)]
+    pub recent_commits: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateResult {
+    pub updated: bool,
+    pub restarting: bool,
+    pub previous_commit: String,
+    pub new_commit: String,
+    pub message: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +258,12 @@ pub enum ControlRequest {
     CloseSession {
         close_remote_window: bool,
     },
+    GetAppIcons,
+    CheckUpdate,
+    TriggerUpdate {
+        #[serde(default)]
+        force: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,6 +272,10 @@ pub enum ControlEvent {
     Welcome {
         protocol_version: u32,
         host_name: String,
+        #[serde(default)]
+        host_version: Option<String>,
+        #[serde(default)]
+        host_commit: Option<String>,
     },
     AuthError {
         message: String,
@@ -235,8 +283,17 @@ pub enum ControlEvent {
     AppsList {
         apps: Vec<AppEntry>,
     },
+    AppIcons {
+        apps: Vec<AppIconEntry>,
+    },
     WindowsList {
         windows: Vec<WindowEntry>,
+    },
+    UpdateStatus {
+        status: UpdateStatus,
+    },
+    UpdateResult {
+        result: UpdateResult,
     },
     Attached {
         metadata: WindowMetadata,
@@ -505,6 +562,86 @@ mod tests {
             let s = serde_json::to_string(&ev).expect("serialize");
             let p: ControlEvent = serde_json::from_str(&s).expect("deserialize");
             assert_eq!(p, ev);
+        }
+    }
+
+    #[test]
+    fn milestone4_messages_roundtrip() {
+        let requests = [
+            ControlRequest::GetAppIcons,
+            ControlRequest::CheckUpdate,
+            ControlRequest::TriggerUpdate { force: false },
+            ControlRequest::TriggerUpdate { force: true },
+        ];
+        for req in requests {
+            let s = serde_json::to_string(&req).expect("serialize request");
+            let back: ControlRequest = serde_json::from_str(&s).expect("deserialize request");
+            assert_eq!(back, req);
+        }
+
+        let force_default: ControlRequest =
+            serde_json::from_str(r#"{"type":"trigger_update"}"#).expect("default force");
+        assert_eq!(force_default, ControlRequest::TriggerUpdate { force: false });
+
+        let welcome_legacy: ControlEvent =
+            serde_json::from_str(r#"{"type":"welcome","protocol_version":4,"host_name":"HostA"}"#)
+                .expect("legacy welcome without version");
+        assert_eq!(
+            welcome_legacy,
+            ControlEvent::Welcome {
+                protocol_version: 4,
+                host_name: "HostA".into(),
+                host_version: None,
+                host_commit: None,
+            }
+        );
+
+        let events = [
+            ControlEvent::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                host_name: "JornComputer".into(),
+                host_version: Some(APP_VERSION.into()),
+                host_commit: Some(GIT_COMMIT.into()),
+            },
+            ControlEvent::AppIcons {
+                apps: vec![AppIconEntry {
+                    id: "aurora".into(),
+                    name: "Aurora".into(),
+                    icon: Some(WindowIcon {
+                        width: 1,
+                        height: 1,
+                        rgba: vec![1, 2, 3, 255],
+                    }),
+                }],
+            },
+            ControlEvent::UpdateStatus {
+                status: UpdateStatus {
+                    current_version: "0.4.0".into(),
+                    current_commit: "abc12345".into(),
+                    local_head: "abc12345deadbeef".into(),
+                    remote_head: "fedcba9876543210".into(),
+                    branch: "master".into(),
+                    commits_behind: 2,
+                    update_available: true,
+                    dirty_worktree: false,
+                    repo_dir: r"C:\_code\window_control".into(),
+                    recent_commits: vec!["fedcba9 feat: update".into()],
+                },
+            },
+            ControlEvent::UpdateResult {
+                result: UpdateResult {
+                    updated: true,
+                    restarting: true,
+                    previous_commit: "abc12345".into(),
+                    new_commit: "fedcba98".into(),
+                    message: "Updated and restarting".into(),
+                },
+            },
+        ];
+        for ev in events {
+            let s = serde_json::to_string(&ev).expect("serialize event");
+            let back: ControlEvent = serde_json::from_str(&s).expect("deserialize event");
+            assert_eq!(back, ev);
         }
     }
 }

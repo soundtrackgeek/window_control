@@ -2859,7 +2859,7 @@ dependencies = [
 
 [[package]]
 name = "window-control-audio"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "cpal",
@@ -2871,7 +2871,7 @@ dependencies = [
 
 [[package]]
 name = "window-control-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2889,12 +2889,13 @@ dependencies = [
  "window-control-protocol",
  "window-control-video",
  "windows 0.61.3",
+ "windows-core 0.61.2",
  "winit",
 ]
 
 [[package]]
 name = "window-control-host"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2917,11 +2918,12 @@ dependencies = [
 
 [[package]]
 name = "window-control-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64",
  "bytes",
+ "dirs",
  "hex",
  "quinn",
  "rcgen",
@@ -2932,11 +2934,12 @@ dependencies = [
  "sha2",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
 name = "window-control-video"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "thiserror 2.0.21",

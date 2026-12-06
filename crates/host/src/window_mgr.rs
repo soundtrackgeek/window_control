@@ -467,26 +467,39 @@ pub fn extract_window_icon(hwnd: HWND, exe_path: &str) -> Option<WindowIcon> {
         return Some(icon);
     }
 
-    if !exe_path.is_empty() {
-        let wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut large = HICON::default();
-        let count = unsafe {
-            ExtractIconExW(
-                windows::core::PCWSTR(wide.as_ptr()),
-                0,
-                Some(&mut large),
-                None,
-                1,
-            )
-        };
-        if count > 0 && !large.0.is_null() {
-            let icon = hicon_to_rgba(large);
-            let _ = unsafe { DestroyIcon(large) };
-            return icon;
-        }
-    }
+    extract_exe_icon(exe_path)
+}
 
+pub fn extract_exe_icon(exe_path: &str) -> Option<WindowIcon> {
+    if exe_path.is_empty() {
+        return None;
+    }
+    let wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut large = HICON::default();
+    let count = unsafe {
+        ExtractIconExW(
+            windows::core::PCWSTR(wide.as_ptr()),
+            0,
+            Some(&mut large),
+            None,
+            1,
+        )
+    };
+    if count > 0 && !large.0.is_null() {
+        let icon = hicon_to_rgba(large);
+        let _ = unsafe { DestroyIcon(large) };
+        return icon;
+    }
     None
+}
+
+pub fn extract_app_icon(exe_path: &str) -> Option<WindowIcon> {
+    if let Some(hwnd) = find_window_for_exe(exe_path)
+        && let Some(icon) = extract_window_icon(hwnd, exe_path)
+    {
+        return Some(icon);
+    }
+    extract_exe_icon(exe_path)
 }
 
 fn hicon_to_rgba(hicon: HICON) -> Option<WindowIcon> {
@@ -558,8 +571,8 @@ fn read_icon_bitmaps(info: &ICONINFO) -> Option<WindowIcon> {
     }
 
     if w > 64 || h > 64 {
-        let target_w = 32u32;
-        let target_h = 32u32;
+        let target_w = 48u32;
+        let target_h = 48u32;
         let mut scaled = vec![0u8; (target_w * target_h * 4) as usize];
         for dy in 0..target_h {
             let sy = dy * h / target_h;

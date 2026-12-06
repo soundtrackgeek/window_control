@@ -2,7 +2,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use window_control_protocol::{AudioCodec, DEFAULT_PORT};
+use window_control_protocol::{
+    AudioCodec, DEFAULT_GIT_BRANCH, DEFAULT_GIT_REPO_URL, DEFAULT_PORT,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientConfig {
@@ -24,6 +26,14 @@ pub struct ClientConfig {
     pub clipboard_sync: bool,
     #[serde(default = "default_true")]
     pub popup_mirroring: bool,
+    #[serde(default)]
+    pub repo_dir: Option<PathBuf>,
+    #[serde(default = "default_git_repo_url")]
+    pub git_repo_url: String,
+    #[serde(default = "default_git_branch")]
+    pub git_branch: String,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 fn default_true() -> bool {
@@ -32,6 +42,14 @@ fn default_true() -> bool {
 
 fn default_audio_bitrate_kbps() -> u32 {
     256
+}
+
+fn default_git_repo_url() -> String {
+    DEFAULT_GIT_REPO_URL.to_string()
+}
+
+fn default_git_branch() -> String {
+    DEFAULT_GIT_BRANCH.to_string()
 }
 
 impl Default for ClientConfig {
@@ -47,6 +65,10 @@ impl Default for ClientConfig {
             mute_host_during_stream: true,
             clipboard_sync: true,
             popup_mirroring: true,
+            repo_dir: None,
+            git_repo_url: default_git_repo_url(),
+            git_branch: default_git_branch(),
+            auto_check_updates: true,
         }
     }
 }
@@ -101,5 +123,9 @@ trust_on_first_use = true
         assert!(parsed.mute_host_during_stream);
         assert!(parsed.clipboard_sync);
         assert!(parsed.popup_mirroring);
+        assert_eq!(parsed.repo_dir, None);
+        assert_eq!(parsed.git_repo_url, DEFAULT_GIT_REPO_URL);
+        assert_eq!(parsed.git_branch, DEFAULT_GIT_BRANCH);
+        assert!(parsed.auto_check_updates);
     }
 }

@@ -4,9 +4,17 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[lib]
+name = "window_control_client"
+path = "src/lib.rs"
+
 [[bin]]
 name = "window-control"
 path = "src/main.rs"
+
+[[bin]]
+name = "window-controlw"
+path = "src/bin/window-controlw.rs"
 
 [dependencies]
 anyhow.workspace = true
@@ -25,13 +33,24 @@ winit.workspace = true
 window-control-audio = { path = "../audio" }
 window-control-protocol = { path = "../protocol" }
 window-control-video = { path = "../video" }
+windows-core.workspace = true
 
 [dependencies.windows]
 workspace = true
 features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_EnhancedStorage",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
 ]

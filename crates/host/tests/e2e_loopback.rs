@@ -8,10 +8,10 @@ use window_control_host::config::HostConfig;
 use window_control_host::session::run_server;
 use window_control_host::window_mgr::enable_per_monitor_dpi_awareness;
 use window_control_protocol::{
-    AudioCodec, AudioConfig, ControlEvent, ControlRequest, InputEvent, MouseButton,
-    PROTOCOL_VERSION, RoutedInput, STREAM_KIND_AUDIO, STREAM_KIND_VIDEO, build_client_config,
-    build_server_config, install_crypto_provider, load_or_generate_host_cert, read_json_message,
-    read_stream_kind, read_video_frame, write_json_message,
+    APP_VERSION, AudioCodec, AudioConfig, ControlEvent, ControlRequest, GIT_COMMIT, InputEvent,
+    MouseButton, PROTOCOL_VERSION, RoutedInput, STREAM_KIND_AUDIO, STREAM_KIND_VIDEO,
+    build_client_config, build_server_config, install_crypto_provider, load_or_generate_host_cert,
+    read_json_message, read_stream_kind, read_video_frame, write_json_message,
 };
 use window_control_video::MfH264Decoder;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
@@ -221,8 +221,29 @@ async fn e2e_quic_wgc_h264_loopback() {
         .await
         .expect("read Welcome")
     {
-        ControlEvent::Welcome { .. } => {}
+        ControlEvent::Welcome {
+            host_version,
+            host_commit,
+            ..
+        } => {
+            assert_eq!(host_version.as_deref(), Some(APP_VERSION));
+            assert_eq!(host_commit.as_deref(), Some(GIT_COMMIT));
+        }
         other => panic!("expected Welcome, got {other:?}"),
+    }
+
+    write_json_message(&mut ctrl_send, &ControlRequest::GetAppIcons)
+        .await
+        .expect("send GetAppIcons");
+    match read_json_message::<_, ControlEvent>(&mut ctrl_recv)
+        .await
+        .expect("read AppIcons")
+    {
+        ControlEvent::AppIcons { apps } => {
+            assert!(apps.iter().any(|a| a.id == "aurora"));
+            assert!(apps.iter().any(|a| a.id == "totalcmd"));
+        }
+        other => panic!("expected AppIcons, got {other:?}"),
     }
 
     write_json_message(&mut ctrl_send, &ControlRequest::ListWindows)

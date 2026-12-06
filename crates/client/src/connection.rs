@@ -9,11 +9,11 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use window_control_audio::{AudioDecoder, AudioPlayer, SAMPLES_PER_FRAME};
 use window_control_protocol::{
-    AppEntry, AudioStreamInfo, ClipboardData, ControlEvent, ControlRequest, CursorShape,
-    DEFAULT_PORT, PROTOCOL_VERSION, PopupInfo, RoutedInput, STREAM_KIND_AUDIO,
-    STREAM_KIND_POPUP_VIDEO, STREAM_KIND_VIDEO, WindowEntry, WindowMetadata, build_client_config,
-    read_audio_frame, read_json_message, read_popup_stream_hwnd, read_stream_kind,
-    read_video_frame, write_json_message,
+    AppEntry, AppIconEntry, AudioStreamInfo, ClipboardData, ControlEvent, ControlRequest,
+    CursorShape, DEFAULT_PORT, PROTOCOL_VERSION, PopupInfo, RoutedInput, STREAM_KIND_AUDIO,
+    STREAM_KIND_POPUP_VIDEO, STREAM_KIND_VIDEO, UpdateResult, UpdateStatus, WindowEntry,
+    WindowMetadata, build_client_config, read_audio_frame, read_json_message,
+    read_popup_stream_hwnd, read_stream_kind, read_video_frame, write_json_message,
 };
 use window_control_video::{DecodedFrame, MfH264Decoder};
 use winit::event_loop::EventLoopProxy;
@@ -62,6 +62,8 @@ pub struct ConnectedHost {
     pub ctrl_send: SendStream,
     pub ctrl_recv: RecvStream,
     pub host_name: String,
+    pub host_version: Option<String>,
+    pub host_commit: Option<String>,
     pub observed_fingerprint: Option<String>,
 }
 
@@ -136,19 +138,22 @@ pub async fn connect_and_auth(
     )
     .await?;
 
-    let host_name = match read_json_message::<_, ControlEvent>(&mut ctrl_recv).await? {
-        ControlEvent::Welcome {
-            protocol_version,
-            host_name,
-        } => {
-            if protocol_version != PROTOCOL_VERSION {
-                bail!("protocol mismatch: host={protocol_version}, client={PROTOCOL_VERSION}");
+    let (host_name, host_version, host_commit) =
+        match read_json_message::<_, ControlEvent>(&mut ctrl_recv).await? {
+            ControlEvent::Welcome {
+                protocol_version,
+                host_name,
+                host_version,
+                host_commit,
+            } => {
+                if protocol_version != PROTOCOL_VERSION {
+                    bail!("protocol mismatch: host={protocol_version}, client={PROTOCOL_VERSION}");
+                }
+                (host_name, host_version, host_commit)
             }
-            host_name
-        }
-        ControlEvent::AuthError { message } => bail!("authentication rejected: {message}"),
-        other => bail!("unexpected handshake response: {other:?}"),
-    };
+            ControlEvent::AuthError { message } => bail!("authentication rejected: {message}"),
+            other => bail!("unexpected handshake response: {other:?}"),
+        };
 
     let observed_fingerprint = observed_sink.lock().ok().and_then(|g| g.clone());
     Ok(ConnectedHost {
@@ -157,6 +162,8 @@ pub async fn connect_and_auth(
         ctrl_send,
         ctrl_recv,
         host_name,
+        host_version,
+        host_commit,
         observed_fingerprint,
     })
 }
@@ -176,6 +183,33 @@ pub async fn fetch_windows(host: &mut ConnectedHost) -> Result<Vec<WindowEntry>>
         ControlEvent::WindowsList { windows } => Ok(windows),
         ControlEvent::Error { message } => bail!("host error: {message}"),
         other => bail!("unexpected response to ListWindows: {other:?}"),
+    }
+}
+
+pub async fn fetch_app_icons(host: &mut ConnectedHost) -> Result<Vec<AppIconEntry>> {
+    write_json_message(&mut host.ctrl_send, &ControlRequest::GetAppIcons).await?;
+    match read_json_message::<_, ControlEvent>(&mut host.ctrl_recv).await? {
+        ControlEvent::AppIcons { apps } => Ok(apps),
+        ControlEvent::Error { message } => bail!("host error: {message}"),
+        other => bail!("unexpected response to GetAppIcons: {other:?}"),
+    }
+}
+
+pub async fn check_host_update(host: &mut ConnectedHost) -> Result<UpdateStatus> {
+    write_json_message(&mut host.ctrl_send, &ControlRequest::CheckUpdate).await?;
+    match read_json_message::<_, ControlEvent>(&mut host.ctrl_recv).await? {
+        ControlEvent::UpdateStatus { status } => Ok(status),
+        ControlEvent::Error { message } => bail!("host error: {message}"),
+        other => bail!("unexpected response to CheckUpdate: {other:?}"),
+    }
+}
+
+pub async fn trigger_host_update(host: &mut ConnectedHost, force: bool) -> Result<UpdateResult> {
+    write_json_message(&mut host.ctrl_send, &ControlRequest::TriggerUpdate { force }).await?;
+    match read_json_message::<_, ControlEvent>(&mut host.ctrl_recv).await? {
+        ControlEvent::UpdateResult { result } => Ok(result),
+        ControlEvent::Error { message } => bail!("host error: {message}"),
+        other => bail!("unexpected response to TriggerUpdate: {other:?}"),
     }
 }
 
