@@ -1,21 +1,26 @@
-use crate::window_mgr::{get_client_rect_screen, hwnd_from_u64, is_window_valid};
+use crate::window_mgr::{
+    get_client_rect_screen, get_process_exe, get_window_pid, get_window_title, hwnd_from_u64,
+    is_window_valid,
+};
 use std::collections::HashSet;
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::warn;
 use window_control_protocol::{InputEvent, MouseButton};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSE_EVENT_FLAGS,
-    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, SW_RESTORE, SWP_ASYNCWINDOWPOS,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursorPos, SetForegroundWindow, SetWindowPos,
-    ShowWindowAsync,
+    GetClipCursor, GetForegroundWindow, GetSystemMetrics, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
+    SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursorPos, SetForegroundWindow,
+    SetWindowPos, ShowWindowAsync,
 };
 
 const XBUTTON1_DATA: u32 = 1;
@@ -35,6 +40,19 @@ pub fn client_norm_to_screen(
     let sx = cx + ((nx.clamp(0.0, 1.0) as f64) * max_x).round() as i32;
     let sy = cy + ((ny.clamp(0.0, 1.0) as f64) * max_y).round() as i32;
     (sx, sy)
+}
+
+/// Maps physical virtual-desktop pixel coordinates to Win32 `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`
+/// normalized `[0, 65535]` coordinates.
+pub fn screen_to_abs_virtual(sx: i32, sy: i32, vx: i32, vy: i32, vw: i32, vh: i32) -> (i32, i32) {
+    let norm = |coord: i32, origin: i32, span: i32| -> i32 {
+        if span <= 1 {
+            return 0;
+        }
+        let frac = (f64::from(coord - origin) / f64::from(span - 1)).clamp(0.0, 1.0);
+        (frac * 65535.0).round() as i32
+    };
+    (norm(sx, vx, vw), norm(sy, vy, vh))
 }
 
 pub struct InputInjector {
@@ -151,22 +169,52 @@ impl InputInjector {
         }
         let (sx, sy) = client_norm_to_screen(nx, ny, cx, cy, cw, ch);
         if let Err(err) = unsafe { SetCursorPos(sx, sy) } {
+            let fallback_ok = self.send_mouse_move_abs(sx, sy);
             if let Some(suppressed) =
                 take_rate_limited_warn(&mut self.last_cursor_warn, &mut self.suppressed_cursor_warns)
             {
-                if err.code().0 == 0 {
-                    let desktop_status = crate::screensaver::diagnose_input_desktop()
-                        .unwrap_or_else(|| {
-                            "host desktop is locked, on screensaver/UAC, or in a minimized/disconnected RDP session".into()
-                        });
-                    warn!(?err, sx, sy, suppressed, %desktop_status, "SetCursorPos failed");
-                } else {
-                    warn!(?err, sx, sy, suppressed, "SetCursorPos failed");
-                }
+                let desktop_status = crate::screensaver::diagnose_input_desktop()
+                    .unwrap_or_else(|| "Default (active)".into());
+                let fg_and_clip = describe_foreground_and_clip();
+                warn!(
+                    ?err,
+                    sx,
+                    sy,
+                    suppressed,
+                    fallback_ok,
+                    %desktop_status,
+                    %fg_and_clip,
+                    "SetCursorPos failed; attempted SendInput absolute move fallback"
+                );
             }
-            return false;
+            return fallback_ok;
         }
         true
+    }
+
+    fn send_mouse_move_abs(&self, sx: i32, sy: i32) -> bool {
+        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+        if vw <= 0 || vh <= 0 {
+            return false;
+        }
+        let (dx, dy) = screen_to_abs_virtual(sx, sy, vx, vy, vw, vh);
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) > 0 }
     }
 
     fn send_mouse(&mut self, mouse_data: u32, flags: MOUSE_EVENT_FLAGS) {
@@ -234,6 +282,25 @@ impl InputInjector {
             );
         }
     }
+}
+
+fn describe_foreground_and_clip() -> String {
+    let fg = unsafe { GetForegroundWindow() };
+    let fg_desc = if fg.0.is_null() {
+        "none".to_string()
+    } else {
+        let pid = get_window_pid(fg);
+        let title = get_window_title(fg);
+        let exe = get_process_exe(pid);
+        format!("hwnd=0x{:x} pid={pid} title='{title}' exe='{exe}'", fg.0 as usize)
+    };
+    let mut clip = RECT::default();
+    let clip_desc = if unsafe { GetClipCursor(&mut clip) }.is_ok() {
+        format!("({},{})..({},{})", clip.left, clip.top, clip.right, clip.bottom)
+    } else {
+        "<unavailable>".to_string()
+    };
+    format!("fg=[{fg_desc}] clip={clip_desc}")
 }
 
 fn take_rate_limited_warn(last: &mut Option<Instant>, suppressed: &mut u64) -> Option<u64> {
@@ -305,6 +372,23 @@ mod tests {
         assert_eq!(
             client_norm_to_screen(-0.5, 1.5, -1820, -200, 1200, 800),
             (-1820, 599)
+        );
+    }
+
+    #[test]
+    fn screen_to_abs_virtual_maps_edges_and_negative_origin() {
+        assert_eq!(screen_to_abs_virtual(0, 0, 0, 0, 1920, 1080), (0, 0));
+        assert_eq!(
+            screen_to_abs_virtual(1919, 1079, 0, 0, 1920, 1080),
+            (65535, 65535)
+        );
+        assert_eq!(
+            screen_to_abs_virtual(-1920, -1080, -1920, -1080, 3840, 2160),
+            (0, 0)
+        );
+        assert_eq!(
+            screen_to_abs_virtual(1919, 1079, -1920, -1080, 3840, 2160),
+            (65535, 65535)
         );
     }
 }

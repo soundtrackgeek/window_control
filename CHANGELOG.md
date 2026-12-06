@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-06
+
+### Fixed
+
+- Guarded `PrintWindow` in `capture.rs` with `is_window_responsive` (`IsHungAppWindow` + 200 ms `SendMessageTimeoutW(WM_NULL)`) so an unresponsive target app cannot freeze the capture thread indefinitely; added explicit attach-time `warn!` diagnostics when a target window is DWM-cloaked (`DWMWA_CLOAKED`) or hung.
+- Added `get_window_cloaked` and `is_window_responsive` helpers in `window_mgr.rs`, prioritizing uncloaked and responsive windows in `find_window_for_exe`.
+- Added `SendInput` absolute virtual-desktop mouse move fallback (`send_mouse_move_abs` / `screen_to_abs_virtual`) in `input.rs` when `SetCursorPos` fails, plus active foreground window and `GetClipCursor` diagnostics on warnings.
+
 ## [0.2.2] - 2026-12-06
 
 ### Fixed

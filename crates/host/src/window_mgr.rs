@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use tracing::debug;
 use window_control_protocol::{WindowEntry, WindowIcon, WindowMetadata};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, DIB_RGB_COLORS, DeleteObject,
     GetDC, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ, ReleaseDC,
@@ -23,9 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, EnumWindows, GCLP_HICON, GCLP_HICONSM, GW_OWNER, GWL_EXSTYLE, GetClassLongPtrW,
     GetClientRect, GetIconInfo, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO,
-    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageTimeoutW,
-    SetWindowPos, ShowWindowAsync, WM_CLOSE, WM_GETICON, WS_EX_TOOLWINDOW,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG,
+    SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageTimeoutW,
+    SetWindowPos, ShowWindowAsync, WM_CLOSE, WM_GETICON, WM_NULL, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -51,6 +51,41 @@ pub fn hwnd_to_u64(hwnd: HWND) -> u64 {
 
 pub fn is_window_valid(hwnd: HWND) -> bool {
     !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)) }.as_bool()
+}
+
+pub fn get_window_cloaked(hwnd: HWND) -> u32 {
+    let mut cloaked = 0u32;
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok();
+    if ok { cloaked } else { 0 }
+}
+
+pub fn is_window_responsive(hwnd: HWND, timeout_ms: u32) -> bool {
+    if !is_window_valid(hwnd) {
+        return false;
+    }
+    if unsafe { IsHungAppWindow(hwnd) }.as_bool() {
+        return false;
+    }
+    let res = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            timeout_ms,
+            None,
+        )
+    };
+    res.0 != 0
 }
 
 pub fn normalize_exe_path(path: &str) -> String {
@@ -182,10 +217,12 @@ pub fn find_window_for_exe(exe_path: &str) -> Option<HWND> {
         .into_iter()
         .filter(|(_, entry)| normalize_exe_path(&entry.exe) == target)
         .max_by_key(|(hwnd, entry)| {
+            let uncloaked = u8::from(get_window_cloaked(*hwnd) == 0);
+            let responsive = u8::from(!unsafe { IsHungAppWindow(*hwnd) }.as_bool());
             let unowned = unsafe { GetWindow(*hwnd, GW_OWNER) }.is_err();
             let area = (entry.width as u64) * (entry.height as u64);
             let non_min = u8::from(!entry.minimized);
-            (u8::from(unowned), non_min, area)
+            (uncloaked, responsive, u8::from(unowned), non_min, area)
         })
         .map(|(hwnd, _)| hwnd)
 }
@@ -560,4 +597,16 @@ fn read_bitmap_bgra(
         )
     };
     if lines == 0 { None } else { Some(pixels) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_health_helpers_handle_null_hwnd() {
+        let null = HWND::default();
+        assert_eq!(get_window_cloaked(null), 0);
+        assert!(!is_window_responsive(null, 50));
+    }
 }

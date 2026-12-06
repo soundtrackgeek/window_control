@@ -1,6 +1,7 @@
 use crate::config::CaptureMode;
 use crate::window_mgr::{
-    compute_client_crop, get_client_rect_screen, hwnd_from_u64, is_window_valid,
+    compute_client_crop, get_client_rect_screen, hwnd_from_u64, is_window_responsive,
+    is_window_valid,
 };
 use anyhow::{Context, Result, anyhow};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -509,6 +510,7 @@ fn run_print_window_loop(
     let started_at = Instant::now();
     let mut dib: Option<GdiDibBuffer> = None;
     let mut logged_first = false;
+    let mut last_hung_warn: Option<Instant> = None;
 
     let (primary_flags, fallback_flags) = match capture_mode {
         CaptureMode::Client => (
@@ -527,6 +529,20 @@ fn run_print_window_loop(
             closed.store(true, Ordering::SeqCst);
             slot.wake();
             break;
+        }
+        if !is_window_responsive(hwnd, 200) {
+            let now = Instant::now();
+            if last_hung_warn
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(5))
+            {
+                last_hung_warn = Some(now);
+                warn!(
+                    hwnd = format_args!("0x{hwnd_raw:x}"),
+                    "skipping PrintWindow because target window is not responding (hung); restart the target app on the host"
+                );
+            }
+            thread::sleep(Duration::from_millis(100));
+            continue;
         }
 
         if let Some((w, h)) = target_capture_size(hwnd, capture_mode) {

@@ -5,8 +5,9 @@ use crate::config::{CaptureMode, HostConfig};
 use crate::input::{InputInjector, focus_window};
 use crate::screensaver::{ScreensaverGuard, ScreensaverManager};
 use crate::window_mgr::{
-    attach_or_launch_app, close_window, find_window_for_exe, get_window_metadata, hwnd_from_u64,
-    hwnd_to_u64, is_window_valid, list_windows, resize_client_area,
+    attach_or_launch_app, close_window, find_window_for_exe, get_window_cloaked,
+    get_window_metadata, hwnd_from_u64, hwnd_to_u64, is_window_responsive, is_window_valid,
+    list_windows, resize_client_area,
 };
 use anyhow::{Context, Result};
 use std::sync::Arc;
@@ -360,13 +361,16 @@ async fn start_window_stream(
         );
     }
 
-    let metadata = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (metadata, cloaked, responsive) = tokio::task::spawn_blocking(move || -> Result<_> {
         let hwnd = hwnd_from_u64(hwnd_raw);
         if let (Some(w), Some(h)) = (initial_width, initial_height) {
             let _ = resize_client_area(hwnd, w, h);
         }
         let _ = focus_window(hwnd);
-        get_window_metadata(hwnd, true)
+        let meta = get_window_metadata(hwnd, true)?;
+        let cloaked = get_window_cloaked(hwnd);
+        let responsive = is_window_responsive(hwnd, 250);
+        Ok((meta, cloaked, responsive))
     })
     .await??;
     debug!(
@@ -374,9 +378,26 @@ async fn start_window_stream(
         pid = metadata.pid,
         width = metadata.client_width,
         height = metadata.client_height,
+        cloaked,
+        responsive,
         title = %metadata.title,
         "acquired remote window metadata"
     );
+    if cloaked != 0 {
+        warn!(
+            hwnd = format_args!("0x{hwnd_raw:x}"),
+            cloaked,
+            "target window is DWM-cloaked (e.g. on another Windows Virtual Desktop); capture may produce 0 frames"
+        );
+    }
+    if !responsive {
+        warn!(
+            hwnd = format_args!("0x{hwnd_raw:x}"),
+            pid = metadata.pid,
+            title = %metadata.title,
+            "target window is NOT RESPONDING (hung); WGC and PrintWindow cannot capture frames until the app responds or is restarted"
+        );
+    }
 
     let max_fps = config.fps;
     let mut capturer = tokio::task::spawn_blocking(move || {
