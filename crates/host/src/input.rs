@@ -1,7 +1,7 @@
 use crate::window_mgr::{get_client_rect_screen, hwnd_from_u64, is_window_valid};
 use std::collections::HashSet;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::warn;
 use window_control_protocol::{InputEvent, MouseButton};
 use windows::Win32::Foundation::HWND;
@@ -39,6 +39,10 @@ pub fn client_norm_to_screen(
 
 pub struct InputInjector {
     pressed_scancodes: HashSet<u32>,
+    last_cursor_warn: Option<Instant>,
+    suppressed_cursor_warns: u64,
+    last_send_warn: Option<Instant>,
+    suppressed_send_warns: u64,
 }
 
 impl Default for InputInjector {
@@ -51,6 +55,10 @@ impl InputInjector {
     pub fn new() -> Self {
         Self {
             pressed_scancodes: HashSet::new(),
+            last_cursor_warn: None,
+            suppressed_cursor_warns: 0,
+            last_send_warn: None,
+            suppressed_send_warns: 0,
         }
     }
 
@@ -62,7 +70,7 @@ impl InputInjector {
 
         match event {
             InputEvent::MouseMove { nx, ny } => {
-                let _ = move_cursor_to_client(hwnd, nx, ny);
+                let _ = self.move_cursor_to_client(hwnd, nx, ny);
             }
             InputEvent::MouseButton {
                 button,
@@ -74,7 +82,7 @@ impl InputInjector {
                     // Brief settle so WebView2/Chromium activates and async Z-order settles before button-down.
                     thread::sleep(Duration::from_millis(15));
                 }
-                if move_cursor_to_client(hwnd, nx, ny) {
+                if self.move_cursor_to_client(hwnd, nx, ny) {
                     let (flags, data) = match (button, pressed) {
                         (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
                         (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -87,7 +95,7 @@ impl InputInjector {
                         (MouseButton::X2, true) => (MOUSEEVENTF_XDOWN, XBUTTON2_DATA),
                         (MouseButton::X2, false) => (MOUSEEVENTF_XUP, XBUTTON2_DATA),
                     };
-                    send_mouse(data, flags);
+                    self.send_mouse(data, flags);
                 }
             }
             InputEvent::MouseWheel {
@@ -96,12 +104,12 @@ impl InputInjector {
                 nx,
                 ny,
             } => {
-                if move_cursor_to_client(hwnd, nx, ny) {
+                if self.move_cursor_to_client(hwnd, nx, ny) {
                     if delta_y != 0 {
-                        send_mouse(delta_y as u32, MOUSEEVENTF_WHEEL);
+                        self.send_mouse(delta_y as u32, MOUSEEVENTF_WHEEL);
                     }
                     if delta_x != 0 {
-                        send_mouse(delta_x as u32, MOUSEEVENTF_HWHEEL);
+                        self.send_mouse(delta_x as u32, MOUSEEVENTF_HWHEEL);
                     }
                 }
             }
@@ -112,7 +120,7 @@ impl InputInjector {
                 } else {
                     self.pressed_scancodes.remove(&scancode);
                 }
-                send_scancode(scancode, pressed);
+                self.send_scancode(scancode, pressed);
             }
             InputEvent::FocusChanged { focused } => {
                 if focused {
@@ -130,8 +138,112 @@ impl InputInjector {
     pub fn release_all_keys(&mut self) {
         let codes: Vec<u32> = self.pressed_scancodes.drain().collect();
         for scancode in codes {
-            send_scancode(scancode, false);
+            self.send_scancode(scancode, false);
         }
+    }
+
+    fn move_cursor_to_client(&mut self, hwnd: HWND, nx: f32, ny: f32) -> bool {
+        let Some((cx, cy, cw, ch)) = get_client_rect_screen(hwnd) else {
+            return false;
+        };
+        if cw == 0 || ch == 0 {
+            return false;
+        }
+        let (sx, sy) = client_norm_to_screen(nx, ny, cx, cy, cw, ch);
+        if let Err(err) = unsafe { SetCursorPos(sx, sy) } {
+            if let Some(suppressed) =
+                take_rate_limited_warn(&mut self.last_cursor_warn, &mut self.suppressed_cursor_warns)
+            {
+                if err.code().0 == 0 {
+                    let desktop_status = crate::screensaver::diagnose_input_desktop()
+                        .unwrap_or_else(|| {
+                            "host desktop is locked, on screensaver/UAC, or in a minimized/disconnected RDP session".into()
+                        });
+                    warn!(?err, sx, sy, suppressed, %desktop_status, "SetCursorPos failed");
+                } else {
+                    warn!(?err, sx, sy, suppressed, "SetCursorPos failed");
+                }
+            }
+            return false;
+        }
+        true
+    }
+
+    fn send_mouse(&mut self, mouse_data: u32, flags: MOUSE_EVENT_FLAGS) {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: mouse_data,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+        if sent == 0
+            && let Some(suppressed) =
+                take_rate_limited_warn(&mut self.last_send_warn, &mut self.suppressed_send_warns)
+        {
+            warn!(
+                err = %std::io::Error::last_os_error(),
+                ?flags,
+                suppressed,
+                "SendInput mouse returned 0 (blocked by UIPI/session/desktop)"
+            );
+        }
+    }
+
+    fn send_scancode(&mut self, scancode: u32, pressed: bool) {
+        if scancode == 0 {
+            return;
+        }
+        let mut flags: KEYBD_EVENT_FLAGS = KEYEVENTF_SCANCODE;
+        if (scancode & 0xE000) == 0xE000 || scancode > 0xFF {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if !pressed {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: (scancode & 0xFF) as u16,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+        if sent == 0
+            && let Some(suppressed) =
+                take_rate_limited_warn(&mut self.last_send_warn, &mut self.suppressed_send_warns)
+        {
+            warn!(
+                err = %std::io::Error::last_os_error(),
+                scancode,
+                pressed,
+                suppressed,
+                "SendInput keyboard returned 0 (blocked by UIPI/session/desktop)"
+            );
+        }
+    }
+}
+
+fn take_rate_limited_warn(last: &mut Option<Instant>, suppressed: &mut u64) -> Option<u64> {
+    let now = Instant::now();
+    if last.is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(5)) {
+        *last = Some(now);
+        Some(std::mem::take(suppressed))
+    } else {
+        *suppressed += 1;
+        None
     }
 }
 
@@ -139,21 +251,6 @@ impl Drop for InputInjector {
     fn drop(&mut self) {
         self.release_all_keys();
     }
-}
-
-fn move_cursor_to_client(hwnd: HWND, nx: f32, ny: f32) -> bool {
-    let Some((cx, cy, cw, ch)) = get_client_rect_screen(hwnd) else {
-        return false;
-    };
-    if cw == 0 || ch == 0 {
-        return false;
-    }
-    let (sx, sy) = client_norm_to_screen(nx, ny, cx, cy, cw, ch);
-    if let Err(err) = unsafe { SetCursorPos(sx, sy) } {
-        warn!(?err, sx, sy, "SetCursorPos failed");
-        return false;
-    }
-    true
 }
 
 /// Restores and brings `hwnd` to the foreground on the active desktop, returning `true` if focus changed.
@@ -176,64 +273,6 @@ pub fn focus_window(hwnd: HWND) -> bool {
     let _ = unsafe { SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, async_flags) };
     let _ = unsafe { SetForegroundWindow(hwnd) };
     true
-}
-
-fn send_mouse(mouse_data: u32, flags: MOUSE_EVENT_FLAGS) {
-    let input = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouseData: mouse_data,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
-    if sent == 0 {
-        warn!(
-            err = %std::io::Error::last_os_error(),
-            ?flags,
-            "SendInput mouse returned 0 (blocked by UIPI/session/desktop)"
-        );
-    }
-}
-
-fn send_scancode(scancode: u32, pressed: bool) {
-    if scancode == 0 {
-        return;
-    }
-    let mut flags: KEYBD_EVENT_FLAGS = KEYEVENTF_SCANCODE;
-    if (scancode & 0xE000) == 0xE000 || scancode > 0xFF {
-        flags |= KEYEVENTF_EXTENDEDKEY;
-    }
-    if !pressed {
-        flags |= KEYEVENTF_KEYUP;
-    }
-    let input = INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(0),
-                wScan: (scancode & 0xFF) as u16,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
-    if sent == 0 {
-        warn!(
-            err = %std::io::Error::last_os_error(),
-            scancode,
-            pressed,
-            "SendInput keyboard returned 0 (blocked by UIPI/session/desktop)"
-        );
-    }
 }
 
 #[cfg(test)]

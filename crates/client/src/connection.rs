@@ -277,12 +277,21 @@ fn spawn_video_pipeline(
                 }
             };
 
+            let mut logged_first = false;
             while let Ok((w, h, payload)) = pkt_rx.recv() {
                 // Drain queued packets only up to keeping decoder in sync? No: H264 P-frames depend
                 // on previous frames, so decode every packet sequentially and overwrite `latest_frame`.
                 match decoder.decode(&payload, w, h) {
                     Ok(frames) => {
                         if let Some(last) = frames.into_iter().last() {
+                            if !logged_first {
+                                logged_first = true;
+                                info!(
+                                    width = last.width,
+                                    height = last.height,
+                                    "decoded first video frame"
+                                );
+                            }
                             if let Ok(mut guard) = latest_frame.lock() {
                                 *guard = Some(last);
                             }

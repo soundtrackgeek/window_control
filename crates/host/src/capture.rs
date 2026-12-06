@@ -3,11 +3,11 @@ use crate::window_mgr::{
     compute_client_crop, get_client_rect_screen, hwnd_from_u64, is_window_valid,
 };
 use anyhow::{Context, Result, anyhow};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -316,6 +316,8 @@ fn run_capture_loop(
     let closed_cb = Arc::clone(&closed);
     let state_cb = Arc::clone(&state);
     let slot_cb = Arc::clone(&slot);
+    let frames_delivered = Arc::new(AtomicU64::new(0));
+    let frames_cb = Arc::clone(&frames_delivered);
 
     let frame_token = pool
         .FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
@@ -335,7 +337,7 @@ fn run_capture_loop(
                     latest = newer;
                 }
 
-                if let Err(err) = process_captured_frame(
+                match process_captured_frame(
                     hwnd_from_u64(hwnd_raw),
                     capture_mode,
                     min_interval,
@@ -344,7 +346,18 @@ fn run_capture_loop(
                     &state_cb,
                     &slot_cb,
                 ) {
-                    debug!(?err, "skipping captured frame");
+                    Ok(true) => {
+                        if frames_cb.fetch_add(1, Ordering::Relaxed) == 0 {
+                            info!(
+                                hwnd = format_args!("0x{hwnd_raw:x}"),
+                                "received first Windows.Graphics.Capture frame"
+                            );
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        debug!(?err, "skipping captured frame");
+                    }
                 }
                 Ok(())
             },
@@ -366,8 +379,22 @@ fn run_capture_loop(
     }
 
     let _ = init_tx.send(Ok(()));
+    let wgc_started = Instant::now();
 
     while !stop.load(Ordering::Relaxed) && !closed.load(Ordering::Relaxed) {
+        if frames_delivered.load(Ordering::Relaxed) == 0
+            && wgc_started.elapsed() >= Duration::from_millis(1500)
+        {
+            warn!(
+                hwnd = format_args!("0x{hwnd_raw:x}"),
+                "Windows.Graphics.Capture delivered 0 frames within 1.5s; falling back to PrintWindow"
+            );
+            let _ = pool.RemoveFrameArrived(frame_token);
+            let _ = item.RemoveClosed(closed_token);
+            let _ = session.Close();
+            let _ = pool.Close();
+            return run_print_window_loop(hwnd_raw, capture_mode, max_fps, slot, stop, closed);
+        }
         if !is_window_valid(hwnd_from_u64(hwnd_raw)) {
             closed.store(true, Ordering::SeqCst);
             slot.wake();
@@ -473,10 +500,15 @@ fn run_print_window_loop(
     stop: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
 ) -> Result<()> {
+    info!(
+        hwnd = format_args!("0x{hwnd_raw:x}"),
+        "capturing window via PrintWindow fallback"
+    );
     let hwnd = hwnd_from_u64(hwnd_raw);
     let interval = Duration::from_secs_f64(1.0 / max_fps.max(1) as f64);
     let started_at = Instant::now();
     let mut dib: Option<GdiDibBuffer> = None;
+    let mut logged_first = false;
 
     let (primary_flags, fallback_flags) = match capture_mode {
         CaptureMode::Client => (
@@ -522,6 +554,15 @@ fn run_print_window_loop(
                     bgra,
                     timestamp_us,
                 });
+                if !logged_first {
+                    logged_first = true;
+                    info!(
+                        hwnd = format_args!("0x{hwnd_raw:x}"),
+                        width = w,
+                        height = h,
+                        "captured first PrintWindow frame"
+                    );
+                }
             }
         }
 
@@ -542,7 +583,7 @@ fn process_captured_frame(
     frame: &windows::Graphics::Capture::Direct3D11CaptureFrame,
     state_mutex: &Mutex<CaptureState>,
     slot: &LatestFrameSlot,
-) -> Result<()> {
+) -> Result<bool> {
     let mut state = state_mutex.lock().map_err(|_| anyhow!("capture mutex poisoned"))?;
 
     let content_size = frame.ContentSize()?;
@@ -565,7 +606,7 @@ fn process_captured_frame(
     if let Some(last) = state.last_captured_at
         && now.saturating_duration_since(last) < min_interval
     {
-        return Ok(());
+        return Ok(false);
     }
 
     let surface = frame.Surface()?;
@@ -575,12 +616,12 @@ fn process_captured_frame(
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { src_tex.GetDesc(&mut desc) };
     if desc.Width == 0 || desc.Height == 0 {
-        return Ok(());
+        return Ok(false);
     }
 
     let crop = compute_client_crop(hwnd, desc.Width, desc.Height, capture_mode);
     if crop.width == 0 || crop.height == 0 {
-        return Ok(());
+        return Ok(false);
     }
 
     let need_new_staging = match &state.staging {
@@ -657,5 +698,5 @@ fn process_captured_frame(
         bgra,
         timestamp_us,
     });
-    Ok(())
+    Ok(true)
 }

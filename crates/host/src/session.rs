@@ -353,6 +353,12 @@ async fn start_window_stream(
     requested_audio: Option<AudioConfig>,
 ) -> Result<ActiveStream> {
     let guard = screensaver.acquire();
+    if let Some(reason) = crate::screensaver::diagnose_input_desktop() {
+        warn!(
+            %reason,
+            "host interactive desktop is not active; WGC capture and input may be blocked until unlocked"
+        );
+    }
 
     let metadata = tokio::task::spawn_blocking(move || -> Result<_> {
         let hwnd = hwnd_from_u64(hwnd_raw);
@@ -495,6 +501,15 @@ async fn start_window_stream(
             match enc.encode_bgra(&frame.bgra, frame.width, frame.height, stride, key) {
                 Ok(packets) => {
                     for pkt in packets {
+                        if seq == 0 {
+                            info!(
+                                width = pkt.width,
+                                height = pkt.height,
+                                bytes = pkt.annex_b.len(),
+                                is_keyframe = pkt.is_keyframe,
+                                "encoded first video frame"
+                            );
+                        }
                         let flags = if pkt.is_keyframe {
                             VIDEO_FLAG_KEYFRAME
                         } else {

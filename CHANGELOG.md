@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-06
+
+### Fixed
+
+- Added a 1.5-second no-frame watchdog on `Windows.Graphics.Capture` in `capture.rs`: if `StartCapture()` succeeds yet delivers zero frames within 1.5 seconds (such as on an inactive desktop or stalled capture session), the host tears down WGC cleanly and falls back to `PrintWindow` instead of leaving the client viewer blank.
+- Upgraded `screensaver.rs` to actively dismiss windows on the `Screen-saver` desktop (`OpenDesktopW("Screen-saver")` + `EnumDesktopWindows` + `WM_CLOSE`) alongside a non-zero `SendInput` wiggle on session start, and added `diagnose_input_desktop()` (`OpenInputDesktop` / `GetThreadDesktop`) to warn immediately when the host desktop is locked, on UAC, or in a minimized RDP session.
+- Rate-limited repeated `SetCursorPos` and `SendInput` warnings in `input.rs` to at most once every 5 seconds with suppressed-count and `desktop_status` diagnostics, eliminating ~125 Hz log spam when `SetCursorPos` fails with `HRESULT(0x00000000)`.
+- Added first-frame info logs across capture (`capture.rs`), encode (`session.rs`), and decode (`connection.rs`) pipelines for clear end-to-end verification.
+
 ## [0.2.1] - 2026-12-06
 
 ### Fixed
