@@ -1,12 +1,13 @@
 use crate::window_mgr::{
-    get_client_rect_screen, get_window_class_name, get_window_cloaked, get_window_pid,
-    get_window_rect_screen, get_window_title, hwnd_from_u64, hwnd_to_u64, is_window_responsive,
+    collect_process_tree_pids, get_client_rect_screen, get_window_class_name, get_window_cloaked,
+    get_window_pid, get_window_rect_screen, get_window_title, hwnd_from_u64, hwnd_to_u64,
+    is_window_owned_by_root, is_window_responsive,
 };
 use anyhow::{Context, Result};
-use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc as std_mpsc};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::thread;
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -15,11 +16,12 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_NAMECHANGE, EnumWindows, GW_OWNER,
-    GWL_EXSTYLE, GWL_STYLE, GetMessageW, GetWindow, GetWindowLongW, IsIconic, IsWindowVisible,
-    KillTimer, MSG, OBJID_WINDOW, PostThreadMessageW, SetTimer, TranslateMessage,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT, WM_TIMER, WS_CAPTION, WS_CHILD,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
+    GetMessageW, GetWindow, GetWindowLongW, IsIconic, IsWindowVisible, KillTimer, MSG,
+    OBJID_WINDOW, PostThreadMessageW, SetTimer, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_QUIT, WM_TIMER, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::BOOL;
 
@@ -70,7 +72,12 @@ pub fn classify_popup_window(
         return None;
     }
     if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && !decorated {
-        return None;
+        let is_popup_menu_or_dropdown = (style & WS_POPUP.0) != 0
+            || class_name.starts_with("Chrome_WidgetWin_")
+            || matches!(class_name, "#32768" | "ComboLBox" | "DropDown");
+        if !is_popup_menu_or_dropdown {
+            return None;
+        }
     }
     let skip_taskbar = !decorated || (ex_style & WS_EX_APPWINDOW.0) == 0;
     Some((decorated, skip_taskbar))
@@ -78,20 +85,55 @@ pub fn classify_popup_window(
 
 thread_local! {
     static EVENT_FLAG: Cell<*const AtomicBool> = const { Cell::new(std::ptr::null()) };
+    static TRACKED_PIDS: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
+    static ACTIVE_POPUP_HWNDS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+    static PRIMARY_HWND: Cell<u64> = const { Cell::new(0) };
 }
 
 unsafe extern "system" fn win_event_cb(
     _hook: HWINEVENTHOOK,
-    _event: u32,
-    _hwnd: HWND,
+    event: u32,
+    hwnd: HWND,
     id_object: i32,
     _id_child: i32,
     _id_event_thread: u32,
     _dwms_event_time: u32,
 ) {
-    if id_object != OBJID_WINDOW.0 {
+    if id_object != OBJID_WINDOW.0 || hwnd.0.is_null() {
         return;
     }
+
+    let hwnd_raw = hwnd_to_u64(hwnd);
+    let already_tracked_popup = ACTIVE_POPUP_HWNDS
+        .try_with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .is_some_and(|set| set.contains(&hwnd_raw))
+        })
+        .unwrap_or(false);
+
+    let pid_matches = if !already_tracked_popup {
+        let win_pid = get_window_pid(hwnd);
+        win_pid != 0
+            && TRACKED_PIDS
+                .try_with(|cell| cell.try_borrow().ok().is_some_and(|pids| pids.contains(&win_pid)))
+                .unwrap_or(false)
+    } else {
+        false
+    };
+
+    let owner_matches = !already_tracked_popup
+        && !pid_matches
+        && matches!(
+            event,
+            EVENT_OBJECT_CREATE | EVENT_OBJECT_DESTROY | EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE
+        )
+        && is_window_owned_by_root(hwnd, hwnd_from_u64(PRIMARY_HWND.get()));
+
+    if !already_tracked_popup && !pid_matches && !owner_matches {
+        return;
+    }
+
     EVENT_FLAG.with(|cell| {
         let ptr = cell.get();
         if !ptr.is_null() {
@@ -111,6 +153,7 @@ impl PopupTracker {
     pub fn start(
         target_pid: u32,
         primary_hwnd: u64,
+        tracked_pids: Arc<Mutex<HashSet<u32>>>,
         stop: Arc<AtomicBool>,
         tx: mpsc::UnboundedSender<PopupChange>,
     ) -> Result<Self> {
@@ -120,7 +163,7 @@ impl PopupTracker {
         let join = thread::Builder::new()
             .name(format!("wc-winevent-{target_pid}"))
             .spawn(move || {
-                run_popup_tracker_loop(target_pid, primary_hwnd, stop_bg, tx, tid_tx);
+                run_popup_tracker_loop(target_pid, primary_hwnd, tracked_pids, stop_bg, tx, tid_tx);
             })
             .context("spawn WinEvent popup tracker thread")?;
 
@@ -159,32 +202,41 @@ impl Drop for PopupTracker {
 fn run_popup_tracker_loop(
     target_pid: u32,
     primary_hwnd: u64,
+    tracked_pids_shared: Arc<Mutex<HashSet<u32>>>,
     stop: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<PopupChange>,
     tid_tx: std_mpsc::SyncSender<u32>,
 ) {
     let tid = unsafe { GetCurrentThreadId() };
     let dirty = Arc::new(AtomicBool::new(true));
+    let mut local_pids = collect_process_tree_pids(target_pid);
+    if let Ok(mut shared) = tracked_pids_shared.lock() {
+        *shared = local_pids.clone();
+    }
+
     EVENT_FLAG.with(|cell| cell.set(Arc::as_ptr(&dirty)));
+    PRIMARY_HWND.with(|cell| cell.set(primary_hwnd));
+    TRACKED_PIDS.with(|cell| *cell.borrow_mut() = local_pids.clone());
 
     let hook = unsafe {
         SetWinEventHook(
-            EVENT_OBJECT_DESTROY,
+            EVENT_OBJECT_CREATE,
             EVENT_OBJECT_NAMECHANGE,
             None,
             Some(win_event_cb),
-            target_pid,
+            0,
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         )
     };
-    let timer_id = unsafe { SetTimer(None, 0, 250, None) };
+    let timer_id = unsafe { SetTimer(None, 0, 150, None) };
     let _ = tid_tx.send(tid);
 
     let mut tracked: HashMap<u64, PopupInfo> = HashMap::new();
-    reconcile_popups(target_pid, primary_hwnd, &mut tracked, &tx);
+    reconcile_popups(&local_pids, primary_hwnd, &mut tracked, &tx);
 
     let mut msg = MSG::default();
+    let mut timer_ticks: u32 = 0;
     while !stop.load(Ordering::Relaxed) {
         let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if res.0 <= 0 {
@@ -197,8 +249,21 @@ fn run_popup_tracker_loop(
         if stop.load(Ordering::Relaxed) {
             break;
         }
+        if msg.message == WM_TIMER {
+            timer_ticks = timer_ticks.wrapping_add(1);
+            if timer_ticks.is_multiple_of(4) {
+                let fresh = collect_process_tree_pids(target_pid);
+                if fresh != local_pids {
+                    local_pids = fresh;
+                    TRACKED_PIDS.with(|cell| *cell.borrow_mut() = local_pids.clone());
+                    if let Ok(mut shared) = tracked_pids_shared.lock() {
+                        *shared = local_pids.clone();
+                    }
+                }
+            }
+        }
         if (dirty.swap(false, Ordering::AcqRel) || msg.message == WM_TIMER)
-            && !reconcile_popups(target_pid, primary_hwnd, &mut tracked, &tx)
+            && !reconcile_popups(&local_pids, primary_hwnd, &mut tracked, &tx)
         {
             break;
         }
@@ -211,12 +276,15 @@ fn run_popup_tracker_loop(
         let _ = unsafe { UnhookWinEvent(hook) };
     }
     EVENT_FLAG.with(|cell| cell.set(std::ptr::null()));
+    PRIMARY_HWND.with(|cell| cell.set(0));
+    TRACKED_PIDS.with(|cell| cell.borrow_mut().clear());
+    ACTIVE_POPUP_HWNDS.with(|cell| cell.borrow_mut().clear());
     drop(dirty);
     debug!(target_pid, "WinEvent popup tracker thread exited");
 }
 
-struct EnumPopupsState {
-    target_pid: u32,
+struct EnumPopupsState<'a> {
+    tracked_pids: &'a HashSet<u32>,
     primary_hwnd: u64,
     primary_cx: i32,
     primary_cy: i32,
@@ -224,7 +292,7 @@ struct EnumPopupsState {
 }
 
 unsafe extern "system" fn enum_popups_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let state = unsafe { &mut *(lparam.0 as *mut EnumPopupsState) };
+    let state = unsafe { &mut *(lparam.0 as *mut EnumPopupsState<'_>) };
     if state.found.len() >= MAX_MIRRORED_POPUPS {
         return BOOL(0);
     }
@@ -232,13 +300,15 @@ unsafe extern "system" fn enum_popups_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if hwnd_raw == state.primary_hwnd {
         return BOOL(1);
     }
-    if get_window_pid(hwnd) != state.target_pid {
+    let win_pid = get_window_pid(hwnd);
+    let primary = hwnd_from_u64(state.primary_hwnd);
+    if !state.tracked_pids.contains(&win_pid) && !is_window_owned_by_root(hwnd, primary) {
         return BOOL(1);
     }
     if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
         return BOOL(1);
     }
-    if get_window_cloaked(hwnd) != 0 || !is_window_responsive(hwnd, 80) {
+    if get_window_cloaked(hwnd) != 0 || !is_window_responsive(hwnd, 100) {
         return BOOL(1);
     }
 
@@ -296,7 +366,7 @@ unsafe extern "system" fn enum_popups_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
 }
 
 fn reconcile_popups(
-    target_pid: u32,
+    tracked_pids: &HashSet<u32>,
     primary_hwnd: u64,
     tracked: &mut HashMap<u64, PopupInfo>,
     tx: &mpsc::UnboundedSender<PopupChange>,
@@ -307,7 +377,7 @@ fn reconcile_popups(
         .unwrap_or((0, 0, 0, 0));
 
     let mut scan = EnumPopupsState {
-        target_pid,
+        tracked_pids,
         primary_hwnd,
         primary_cx,
         primary_cy,
@@ -316,7 +386,7 @@ fn reconcile_popups(
     let _ = unsafe {
         EnumWindows(
             Some(enum_popups_cb),
-            LPARAM(&mut scan as *mut EnumPopupsState as isize),
+            LPARAM(&mut scan as *mut EnumPopupsState<'_> as isize),
         )
     };
 
@@ -351,12 +421,19 @@ fn reconcile_popups(
         }
     }
 
+    ACTIVE_POPUP_HWNDS.with(|cell| {
+        let mut set = cell.borrow_mut();
+        set.clear();
+        set.extend(tracked.keys().copied());
+    });
+
     true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
 
     #[test]
     fn popup_classifier_filters_noise_and_identifies_dialogs_and_menus() {
@@ -374,10 +451,48 @@ mod tests {
             classify_popup_window(0, WS_EX_TRANSPARENT.0, "OverlayClass", 200, 200),
             None
         );
+        assert_eq!(
+            classify_popup_window(0x94000000, WS_EX_TOOLWINDOW.0, "Tao Thread Event Target", 16, 16),
+            None
+        );
+        assert_eq!(
+            classify_popup_window(0, WS_EX_TOOLWINDOW.0, "Overlay", 200, 100),
+            None
+        );
 
         // Undecorated Win32 right-click context menu (#32768)
         assert_eq!(
             classify_popup_window(0, 0, "#32768", 220, 320),
+            Some((false, true))
+        );
+
+        // WebView2 / Chromium <select> dropdown (Chrome_WidgetWin_1 with WS_POPUP + WS_EX_TOOLWINDOW)
+        assert_eq!(
+            classify_popup_window(
+                WS_POPUP.0,
+                WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0,
+                "Chrome_WidgetWin_1",
+                360,
+                220
+            ),
+            Some((false, true))
+        );
+
+        // Chromium click-through overlay/tooltip must still be ignored
+        assert_eq!(
+            classify_popup_window(
+                WS_POPUP.0,
+                WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0,
+                "Chrome_WidgetWin_1",
+                200,
+                30
+            ),
+            None
+        );
+
+        // Win32 ComboBox dropdown (ComboLBox with WS_POPUP + WS_EX_TOOLWINDOW)
+        assert_eq!(
+            classify_popup_window(WS_POPUP.0, WS_EX_TOOLWINDOW.0, "ComboLBox", 240, 180),
             Some((false, true))
         );
 

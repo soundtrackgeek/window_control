@@ -1,4 +1,5 @@
 use crate::window_mgr::{get_window_pid, get_window_rect_screen, hwnd_from_u64};
+use std::collections::HashSet;
 use tracing::debug;
 use window_control_protocol::CursorShape;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -74,17 +75,17 @@ impl CursorTracker {
         self.poll_if_targeting(None, None)
     }
 
-    /// Polls cursor shape and returns `Some(shape)` when it changed while active for `target_pid`.
-    /// When `target_pid` is `None`, always checks changes (used in tests).
+    /// Polls cursor shape and returns `Some(shape)` when it changed while active for `target_pids`.
+    /// When `target_pids` is `None`, always checks changes (used in tests).
     pub fn poll_if_targeting(
         &mut self,
-        target_pid: Option<u32>,
+        target_pids: Option<&HashSet<u32>>,
         tracked_hwnds: Option<&[u64]>,
     ) -> Option<CursorShape> {
         let (shape, px, py) = self.current_shape_with_pos()?;
-        if let Some(pid) = target_pid {
+        if let Some(pids) = target_pids {
             let fg = unsafe { GetForegroundWindow() };
-            let fg_matches = !fg.0.is_null() && get_window_pid(fg) == pid;
+            let fg_matches = !fg.0.is_null() && pids.contains(&get_window_pid(fg));
             let over_tracked = fg_matches
                 || tracked_hwnds.is_some_and(|hwnds| {
                     hwnds.iter().any(|&raw| {

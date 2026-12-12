@@ -183,40 +183,43 @@ impl ViewerApp {
         })
     }
 
-    fn clamp_popup_position(
+    fn popup_geometry(
         &self,
         event_loop: &ActiveEventLoop,
         popup: &PopupInfo,
-    ) -> (i32, i32) {
+    ) -> (i32, i32, u32, u32) {
+        let fallback_w = popup.width.max(24);
+        let fallback_h = popup.height.max(16);
         let Some(primary_id) = self.primary_id else {
-            return (100, 100);
+            return (100, 100, fallback_w, fallback_h);
         };
         let Some(primary) = self.windows.get(&primary_id) else {
-            return (100, 100);
+            return (100, 100, fallback_w, fallback_h);
         };
-        let (base_x, base_y) = primary
+        let base_origin = primary
             .window
             .inner_position()
             .or_else(|_| primary.window.outer_position())
             .map(|p| (p.x, p.y))
             .unwrap_or((100, 100));
-
-        let mut px = base_x + popup.rel_x;
-        let mut py = base_y + popup.rel_y;
-
-        if let Some(mon) = primary
+        let local_inner = primary.window.inner_size();
+        let mon_bounds = primary
             .window
             .current_monitor()
             .or_else(|| event_loop.primary_monitor())
-        {
-            let mpos = mon.position();
-            let msize = mon.size();
-            let max_x = (mpos.x + msize.width as i32 - popup.width as i32).max(mpos.x);
-            let max_y = (mpos.y + msize.height as i32 - popup.height as i32).max(mpos.y);
-            px = px.clamp(mpos.x, max_x);
-            py = py.clamp(mpos.y, max_y);
-        }
-        (px, py)
+            .map(|mon| {
+                let p = mon.position();
+                let s = mon.size();
+                (p.x, p.y, s.width, s.height)
+            });
+
+        compute_popup_geometry(
+            popup,
+            base_origin,
+            (local_inner.width, local_inner.height),
+            primary.last_remote_size,
+            mon_bounds,
+        )
     }
 
     fn open_or_replace_popup(&mut self, event_loop: &ActiveEventLoop, popup: PopupInfo) {
@@ -224,9 +227,7 @@ impl ViewerApp {
             self.windows.remove(&old_id);
         }
 
-        let w = popup.width.max(24);
-        let h = popup.height.max(16);
-        let (px, py) = self.clamp_popup_position(event_loop, &popup);
+        let (px, py, w, h) = self.popup_geometry(event_loop, &popup);
 
         let mut attrs = WindowAttributes::default()
             .with_title(popup.title.clone())
@@ -368,21 +369,16 @@ impl ApplicationHandler<ViewerEvent> for ViewerApp {
                 self.open_or_replace_popup(event_loop, popup);
             }
             ViewerEvent::PopupUpdated { popup } => {
-                let clamped = if !popup.decorated {
-                    Some(self.clamp_popup_position(event_loop, &popup))
-                } else {
-                    None
-                };
+                let (px, py, new_w, new_h) = self.popup_geometry(event_loop, &popup);
                 if let Some(&id) = self.remote_to_local.get(&popup.hwnd)
                     && let Some(mw) = self.windows.get_mut(&id)
                 {
                     if popup.decorated {
                         mw.window.set_title(&popup.title);
-                    }
-                    if let Some((px, py)) = clamped {
+                    } else {
                         mw.window.set_outer_position(PhysicalPosition::new(px, py));
                     }
-                    let new_size = (popup.width.max(24), popup.height.max(16));
+                    let new_size = (new_w, new_h);
                     if mw.last_remote_size != new_size {
                         mw.last_remote_size = new_size;
                         let _ = mw
@@ -633,5 +629,102 @@ fn apply_cursor_to_window(win: &Window, shape: CursorShape) {
             };
             win.set_cursor(icon);
         }
+    }
+}
+
+fn compute_popup_geometry(
+    popup: &PopupInfo,
+    primary_origin: (i32, i32),
+    primary_local_size: (u32, u32),
+    primary_remote_size: (u32, u32),
+    monitor_bounds: Option<(i32, i32, u32, u32)>,
+) -> (i32, i32, u32, u32) {
+    let scale_x = if primary_remote_size.0 > 0 && primary_local_size.0 > 0 {
+        f64::from(primary_local_size.0) / f64::from(primary_remote_size.0)
+    } else {
+        1.0
+    };
+    let scale_y = if primary_remote_size.1 > 0 && primary_local_size.1 > 0 {
+        f64::from(primary_local_size.1) / f64::from(primary_remote_size.1)
+    } else {
+        1.0
+    };
+
+    let scaled_rel_x = (f64::from(popup.rel_x) * scale_x).round() as i32;
+    let scaled_rel_y = (f64::from(popup.rel_y) * scale_y).round() as i32;
+
+    let (w, h) = if popup.decorated {
+        (popup.width.max(24), popup.height.max(16))
+    } else {
+        let sw = (f64::from(popup.width) * scale_x).round() as u32;
+        let sh = (f64::from(popup.height) * scale_y).round() as u32;
+        (sw.max(24), sh.max(16))
+    };
+
+    let mut px = primary_origin.0 + scaled_rel_x;
+    let mut py = primary_origin.1 + scaled_rel_y;
+    if let Some((mx, my, mw, mh)) = monitor_bounds {
+        let max_x = (mx + mw as i32 - w as i32).max(mx);
+        let max_y = (my + mh as i32 - h as i32).max(my);
+        px = px.clamp(mx, max_x);
+        py = py.clamp(my, max_y);
+    }
+    (px, py, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_popup_geometry_scales_undecorated_dropdowns_and_clamps_to_monitor() {
+        let dropdown = PopupInfo {
+            hwnd: 0x1234,
+            title: String::new(),
+            rel_x: 400,
+            rel_y: 200,
+            width: 300,
+            height: 200,
+            decorated: false,
+            skip_taskbar: true,
+        };
+
+        // 50% viewer scale shrinks undecorated popup position and size proportionally.
+        let (x, y, w, h) = compute_popup_geometry(
+            &dropdown,
+            (100, 50),
+            (960, 540),
+            (1920, 1080),
+            Some((0, 0, 1920, 1080)),
+        );
+        assert_eq!((x, y, w, h), (300, 150, 150, 100));
+
+        // Near bottom-right monitor edge clamps cleanly inside monitor bounds.
+        let (cx, cy, cw, ch) = compute_popup_geometry(
+            &PopupInfo {
+                rel_x: 1850,
+                rel_y: 1000,
+                ..dropdown.clone()
+            },
+            (0, 0),
+            (1920, 1080),
+            (1920, 1080),
+            Some((0, 0, 1920, 1080)),
+        );
+        assert_eq!((cx, cy, cw, ch), (1620, 880, 300, 200));
+
+        // Decorated dialogs scale their relative position but preserve native client size.
+        let dialog = PopupInfo {
+            decorated: true,
+            ..dropdown
+        };
+        let (dx, dy, dw, dh) = compute_popup_geometry(
+            &dialog,
+            (100, 50),
+            (960, 540),
+            (1920, 1080),
+            Some((0, 0, 1920, 1080)),
+        );
+        assert_eq!((dx, dy, dw, dh), (300, 150, 300, 200));
     }
 }

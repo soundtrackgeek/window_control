@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-12
+
+### Fixed
+
+- Fixed WebView2/Tauri HTML `<select>` dropdowns (e.g. in Aurora) not appearing or not receiving clicks when streamed: `PopupTracker` now tracks the full process tree (`collect_process_tree_pids` via Toolhelp32 snapshots including child `msedgewebview2.exe` processes) plus owner-chain windows (`is_window_owned_by_root`), subscribes across `EVENT_OBJECT_CREATE..=EVENT_OBJECT_NAMECHANGE`, and sweeps every 150 ms.
+- Updated `classify_popup_window` to mirror undecorated `WS_EX_TOOLWINDOW` popups when they are true `WS_POPUP`, `Chrome_WidgetWin_*`, `#32768`, `ComboLBox`, or `DropDown` windows while continuing to ignore click-through `WS_EX_TRANSPARENT` overlays and 16x16 helper windows.
+- Updated `focus_window_with_app_pids` in `input.rs` and `CursorTracker::poll_if_targeting` in `cursor.rs` to treat all PIDs in the attached process tree as belonging to the app, preventing keyboard/focus events from stealing foreground focus away from open child-process dropdowns or menus.
+- Added proportional scaling (`compute_popup_geometry`) for undecorated popup relative offsets and dimensions in `crates/client/src/viewer.rs` so dropdowns align accurately even when the client window scale differs from the host window size.
+
 ## [0.4.0] - 2026-12-06
 
 ### Added

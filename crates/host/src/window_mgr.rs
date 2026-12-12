@@ -1,5 +1,6 @@
 use crate::config::{CaptureMode, ConfiguredApp};
 use anyhow::{Context, Result, anyhow, bail};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -12,6 +13,9 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, DIB_RGB_COLORS, DeleteObject,
     GetDC, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ, ReleaseDC,
 };
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -20,13 +24,13 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, EnumWindows, GCLP_HICON, GCLP_HICONSM, GW_OWNER, GWL_EXSTYLE, GetClassLongPtrW,
-    GetClassNameW, GetClientRect, GetIconInfo, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL,
-    ICON_SMALL2, ICONINFO, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    SMTO_ABORTIFHUNG, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SendMessageTimeoutW, SetWindowPos, ShowWindowAsync, WM_CLOSE, WM_GETICON, WM_NULL,
-    WS_EX_TOOLWINDOW,
+    DestroyIcon, EnumWindows, GA_ROOT, GCLP_HICON, GCLP_HICONSM, GW_OWNER, GWL_EXSTYLE, GetAncestor,
+    GetClassLongPtrW, GetClassNameW, GetClientRect, GetIconInfo, GetWindow, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HICON,
+    ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsHungAppWindow, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos, ShowWindowAsync,
+    WM_CLOSE, WM_GETICON, WM_NULL, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -52,6 +56,87 @@ pub fn hwnd_to_u64(hwnd: HWND) -> u64 {
 
 pub fn is_window_valid(hwnd: HWND) -> bool {
     !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)) }.as_bool()
+}
+
+/// Expands `root_pid` into the set containing `root_pid` and all descendant PIDs given `(pid, parent_pid)` edges.
+pub fn expand_process_tree(root_pid: u32, edges: &[(u32, u32)]) -> HashSet<u32> {
+    let mut result = HashSet::new();
+    if root_pid == 0 {
+        return result;
+    }
+
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(pid, ppid) in edges {
+        if pid != 0 && ppid != 0 && pid != ppid {
+            children.entry(ppid).or_default().push(pid);
+        }
+    }
+
+    let mut queue = VecDeque::new();
+    result.insert(root_pid);
+    queue.push_back(root_pid);
+    while let Some(pid) = queue.pop_front() {
+        if let Some(child_pids) = children.get(&pid) {
+            for &child in child_pids {
+                if result.insert(child) {
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Collects `root_pid` and all live descendant PIDs (e.g. `msedgewebview2.exe` subprocesses).
+pub fn collect_process_tree_pids(root_pid: u32) -> HashSet<u32> {
+    if root_pid == 0 {
+        return HashSet::new();
+    }
+
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return HashSet::from([root_pid]);
+    };
+
+    let mut edges = Vec::new();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok() {
+        loop {
+            edges.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+    let _ = unsafe { CloseHandle(snapshot) };
+    expand_process_tree(root_pid, &edges)
+}
+
+/// Returns `true` if `hwnd` has an owner chain reaching `root_hwnd` (or a window whose `GA_ROOT` is `root_hwnd`).
+pub fn is_window_owned_by_root(hwnd: HWND, root_hwnd: HWND) -> bool {
+    if hwnd.0.is_null() || root_hwnd.0.is_null() {
+        return false;
+    }
+    let mut cur = hwnd;
+    for _ in 0..8 {
+        let Ok(owner) = (unsafe { GetWindow(cur, GW_OWNER) }) else {
+            return false;
+        };
+        if owner.0.is_null() {
+            return false;
+        }
+        if owner == root_hwnd {
+            return true;
+        }
+        let anc = unsafe { GetAncestor(owner, GA_ROOT) };
+        if !anc.0.is_null() && anc == root_hwnd {
+            return true;
+        }
+        cur = owner;
+    }
+    false
 }
 
 pub fn get_window_cloaked(hwnd: HWND) -> u32 {
@@ -639,5 +724,26 @@ mod tests {
         let null = HWND::default();
         assert_eq!(get_window_cloaked(null), 0);
         assert!(!is_window_responsive(null, 50));
+        assert!(!is_window_owned_by_root(null, null));
+    }
+
+    #[test]
+    fn expand_process_tree_includes_descendants_and_handles_cycles() {
+        let edges = [
+            (100, 1),    // root -> shell
+            (200, 100),  // msedgewebview2 manager
+            (201, 200),  // renderer
+            (202, 200),  // gpu/utility
+            (203, 100),  // another child
+            (100, 201),  // cycle back to root
+            (300, 301),  // unrelated cycle
+            (301, 300),
+            (400, 0),    // parent 0 ignored
+            (0, 100),    // pid 0 ignored
+            (500, 500),  // self-cycle ignored
+        ];
+        let tree = expand_process_tree(100, &edges);
+        assert_eq!(tree, HashSet::from([100, 200, 201, 202, 203]));
+        assert!(expand_process_tree(0, &edges).is_empty());
     }
 }

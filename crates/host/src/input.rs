@@ -87,6 +87,17 @@ impl InputInjector {
         window_mode: bool,
         allow_focus: bool,
     ) {
+        self.apply_event_with_pids(hwnd_raw, event, window_mode, allow_focus, None);
+    }
+
+    pub fn apply_event_with_pids(
+        &mut self,
+        hwnd_raw: u64,
+        event: InputEvent,
+        window_mode: bool,
+        allow_focus: bool,
+        app_pids: Option<&HashSet<u32>>,
+    ) {
         let hwnd = hwnd_from_u64(hwnd_raw);
         if !is_window_valid(hwnd) {
             return;
@@ -102,7 +113,7 @@ impl InputInjector {
                 nx,
                 ny,
             } => {
-                if allow_focus && pressed && focus_window(hwnd) {
+                if allow_focus && pressed && focus_window_with_app_pids(hwnd, app_pids) {
                     // Brief settle so WebView2/Chromium activates and async Z-order settles before button-down.
                     thread::sleep(Duration::from_millis(15));
                 }
@@ -140,7 +151,7 @@ impl InputInjector {
             InputEvent::Key { scancode, pressed } => {
                 if pressed {
                     if allow_focus {
-                        let _ = focus_window(hwnd);
+                        let _ = focus_window_with_app_pids(hwnd, app_pids);
                     }
                     self.pressed_scancodes.insert(scancode);
                 } else {
@@ -151,7 +162,7 @@ impl InputInjector {
             InputEvent::FocusChanged { focused } => {
                 if focused {
                     if allow_focus {
-                        let _ = focus_window(hwnd);
+                        let _ = focus_window_with_app_pids(hwnd, app_pids);
                     }
                 } else {
                     self.release_all_keys();
@@ -337,6 +348,12 @@ impl Drop for InputInjector {
 
 /// Restores and brings `hwnd` to the foreground on the active desktop, returning `true` if focus changed.
 pub fn focus_window(hwnd: HWND) -> bool {
+    focus_window_with_app_pids(hwnd, None)
+}
+
+/// Like [`focus_window`], but avoids stealing foreground focus away from an already-focused
+/// window in the same application process tree (such as an open WebView2 `<select>` dropdown).
+pub fn focus_window_with_app_pids(hwnd: HWND, app_pids: Option<&HashSet<u32>>) -> bool {
     if !is_window_valid(hwnd) {
         return false;
     }
@@ -345,6 +362,12 @@ pub fn focus_window(hwnd: HWND) -> bool {
     }
     let fg = unsafe { GetForegroundWindow() };
     if fg == hwnd {
+        return false;
+    }
+    if !fg.0.is_null()
+        && let Some(pids) = app_pids
+        && pids.contains(&get_window_pid(fg))
+    {
         return false;
     }
 

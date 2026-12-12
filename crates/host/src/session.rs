@@ -8,12 +8,12 @@ use crate::input::{InputInjector, focus_window};
 use crate::popup_tracker::{PopupChange, PopupTracker};
 use crate::screensaver::{ScreensaverGuard, ScreensaverManager};
 use crate::window_mgr::{
-    attach_or_launch_app, close_window, extract_app_icon, find_window_for_exe, get_window_cloaked,
-    get_window_metadata, hwnd_from_u64, hwnd_to_u64, is_window_responsive, is_window_valid,
-    list_windows, resize_client_area,
+    attach_or_launch_app, close_window, collect_process_tree_pids, extract_app_icon,
+    find_window_for_exe, get_window_cloaked, get_window_metadata, hwnd_from_u64, hwnd_to_u64,
+    is_window_responsive, is_window_valid, list_windows, resize_client_area,
 };
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -897,6 +897,7 @@ async fn start_window_stream(
     }
 
     let target_pid = metadata.pid;
+    let tracked_pids = Arc::new(Mutex::new(collect_process_tree_pids(target_pid)));
     let clipboard_enabled = config.clipboard_sync && requested_clipboard.unwrap_or(true);
     let popups_enabled = config.popup_mirroring && requested_popups.unwrap_or(true);
     let cursor_enabled = config.cursor_sync;
@@ -906,6 +907,7 @@ async fn start_window_stream(
     let conn_in = conn.clone();
     let stop_in = Arc::clone(&stop);
     let popup_map_in = Arc::clone(&popup_decorated_map);
+    let tracked_pids_in = Arc::clone(&tracked_pids);
     let primary_window_mode = capture_mode == CaptureMode::Window;
     let input_task = tokio::spawn(async move {
         let (ev_tx, ev_rx) = std::sync::mpsc::channel::<(u64, InputEvent, bool, bool)>();
@@ -914,7 +916,18 @@ async fn start_window_stream(
             .spawn(move || {
                 let mut injector = InputInjector::new();
                 while let Ok((target_hwnd, ev, win_mode, allow_focus)) = ev_rx.recv() {
-                    injector.apply_event(target_hwnd, ev, win_mode, allow_focus);
+                    let pids_snapshot = if allow_focus {
+                        tracked_pids_in.lock().ok().map(|g| g.clone())
+                    } else {
+                        None
+                    };
+                    injector.apply_event_with_pids(
+                        target_hwnd,
+                        ev,
+                        win_mode,
+                        allow_focus,
+                        pids_snapshot.as_ref(),
+                    );
                 }
             })
             .ok();
@@ -980,6 +993,7 @@ async fn start_window_stream(
         let cstop = Arc::clone(&cursor_stop);
         let event_tx_cur = event_tx.clone();
         let popup_map_cur = Arc::clone(&popup_decorated_map);
+        let tracked_pids_cur = Arc::clone(&tracked_pids);
         let cursor_task = tokio::task::spawn_blocking(move || {
             let mut tracker = CursorTracker::new();
             while !stop_cur.load(Ordering::Relaxed) && !cstop.load(Ordering::Relaxed) {
@@ -987,7 +1001,11 @@ async fn start_window_stream(
                 if let Ok(guard) = popup_map_cur.lock() {
                     tracked.extend(guard.keys().copied());
                 }
-                if let Some(shape) = tracker.poll_if_targeting(Some(target_pid), Some(&tracked))
+                let pids_snap: HashSet<u32> = tracked_pids_cur
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| HashSet::from([target_pid]));
+                if let Some(shape) = tracker.poll_if_targeting(Some(&pids_snap), Some(&tracked))
                     && event_tx_cur.send(ControlEvent::CursorChanged { shape }).is_err()
                 {
                     break;
@@ -1027,7 +1045,13 @@ async fn start_window_stream(
     let popup_stop = Arc::new(AtomicBool::new(false));
     let popup_tracker = if popups_enabled {
         let (pop_tx, mut pop_rx) = mpsc::unbounded_channel();
-        match PopupTracker::start(target_pid, hwnd_raw, Arc::clone(&popup_stop), pop_tx) {
+        match PopupTracker::start(
+            target_pid,
+            hwnd_raw,
+            Arc::clone(&tracked_pids),
+            Arc::clone(&popup_stop),
+            pop_tx,
+        ) {
             Ok(tracker) => {
                 let conn_pop = conn.clone();
                 let stop_pop = Arc::clone(&stop);
@@ -1044,6 +1068,13 @@ async fn start_window_stream(
                         match change {
                             PopupChange::Opened(info) => {
                                 let pop_hwnd = info.hwnd;
+                                info!(
+                                    hwnd = format_args!("0x{pop_hwnd:x}"),
+                                    width = info.width,
+                                    height = info.height,
+                                    decorated = info.decorated,
+                                    "mirroring popup window"
+                                );
                                 if let Ok(mut m) = popup_map.lock() {
                                     m.insert(pop_hwnd, info.decorated);
                                 }
@@ -1083,6 +1114,10 @@ async fn start_window_stream(
                                 }
                             }
                             PopupChange::Closed(pop_hwnd) => {
+                                info!(
+                                    hwnd = format_args!("0x{pop_hwnd:x}"),
+                                    "closed mirrored popup window"
+                                );
                                 if let Ok(mut m) = popup_map.lock() {
                                     m.remove(&pop_hwnd);
                                 }
