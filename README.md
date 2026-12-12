@@ -6,7 +6,7 @@ Instead of pulling over your entire desktop with RDP or locking your active cons
 
 ---
 
-## Features (v0.4.1)
+## Features (v0.4.2)
 
 - **System Tray Launcher (`window-control tray` / `window-controlw.exe`):** Persistent Windows notification-area launcher on `Keiya` with zero console window, live configured-app status (`●` running / `○` stopped), `Open Windows` submenu, Start Menu shortcut creation, and integrated Git updates for both Client and Host. Host also supports a companion tray icon via `window-control-hostw.exe serve` (or `--tray`).
 - **Taskbar `.lnk` Shortcuts & Per-App Grouping (`window-control create-shortcuts`):** Extracts app icons on the host even for stopped apps (`GetAppIcons`), writes 32-bit BGRA `.ico` files into `%APPDATA%\window-control\icons\`, and generates `.lnk` shortcuts (`IShellLinkW` + `IPropertyStore` `PKEY_AppUserModel_ID`) targeting `window-controlw.exe`. Setting `WindowControl.App.<app_id>` via `SetCurrentProcessExplicitAppUserModelID` before window creation lets Windows pin and group Aurora, Aurora NG, Music Library, and Total Commander as separate taskbar icons.

@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-12
+
+### Fixed
+
+- Fixed client tray self-restart failing after a Git update (`Updates -> Update Client` / `Update Both` or `window-control update --restart-tray`): `build_tray_restart_args` now places top-level `--config`, `--host`, `--token`, `--fingerprint`, and `--insecure` options **before** the `tray` subcommand so Clap accepts all forwarded options.
+- Marked `--config` and `--insecure` as `global = true` in `crates/client/src/cli.rs` so existing `v0.4.0`/`v0.4.1` tray instances launching the updated `v0.4.2` binary with legacy `tray --wait-for-restart --config ...` argument order restart cleanly.
+- Logged headless CLI parse errors to `%APPDATA%\window-control\client-error.log` / `host-error.log` via `Cli::try_parse()` before exiting.
+
 ## [0.4.1] - 2026-12-12
 
 ### Fixed

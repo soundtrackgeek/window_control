@@ -166,12 +166,30 @@ fn init_logging(headless: bool, custom_log_file: Option<&Path>) {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
+fn write_headless_error(msg: &str) {
+    let err_path = default_config_dir().join("host-error.log");
+    if let Some(parent) = err_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&err_path) {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
 pub fn run(headless: bool) -> Result<()> {
     enable_per_monitor_dpi_awareness();
     install_crypto_provider();
     cleanup_old_binaries();
 
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(err) => {
+            if headless && err.use_stderr() {
+                write_headless_error(&format!("CLI parse error: {err}"));
+            }
+            err.exit();
+        }
+    };
     let custom_log = match &cli.command {
         Commands::Serve { log_file, .. } => log_file.as_deref(),
         _ => None,
@@ -183,13 +201,7 @@ pub fn run(headless: bool) -> Result<()> {
         Err(err) => {
             if headless {
                 error!(?err, "window-control-hostw exited with error");
-                let err_path = default_config_dir().join("host-error.log");
-                if let Some(parent) = err_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&err_path) {
-                    let _ = writeln!(f, "{err:#}");
-                }
+                write_headless_error(&format!("{err:#}"));
             }
             Err(err)
         }

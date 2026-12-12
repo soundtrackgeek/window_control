@@ -264,29 +264,39 @@ pub fn run_tray(opts: ClientTrayOptions) -> Result<()> {
     drop(instance_mutex);
 
     if should_restart {
-        let mut restart_args = vec!["tray".to_string(), "--wait-for-restart".to_string()];
-        restart_args.push("--config".to_string());
-        restart_args.push(opts.config_path.to_string_lossy().into_owned());
-        if let Some(h) = opts.cli_host {
-            restart_args.push("--host".into());
-            restart_args.push(h);
-        }
-        if let Some(t) = opts.cli_token {
-            restart_args.push("--token".into());
-            restart_args.push(t);
-        }
-        if let Some(f) = opts.cli_fingerprint {
-            restart_args.push("--fingerprint".into());
-            restart_args.push(f);
-        }
-        if opts.cli_insecure {
-            restart_args.push("--insecure".into());
-        }
-        info!(exe = %startup_exe.display(), "restarting updated Window Control tray");
+        let restart_args = build_tray_restart_args(&opts);
+        info!(exe = %startup_exe.display(), ?restart_args, "restarting updated Window Control tray");
         spawn_restarted_exe(&startup_exe, &restart_args, opts.headless)?;
     }
 
     Ok(())
+}
+
+/// Build CLI arguments for restarting `window-control` / `window-controlw` into tray mode.
+/// Top-level flags must precede the `tray` subcommand so Clap accepts `--host`, `--token`, etc.
+pub fn build_tray_restart_args(opts: &ClientTrayOptions) -> Vec<String> {
+    let mut args = vec![
+        "--config".to_string(),
+        opts.config_path.to_string_lossy().into_owned(),
+    ];
+    if let Some(h) = &opts.cli_host {
+        args.push("--host".into());
+        args.push(h.clone());
+    }
+    if let Some(t) = &opts.cli_token {
+        args.push("--token".into());
+        args.push(t.clone());
+    }
+    if let Some(f) = &opts.cli_fingerprint {
+        args.push("--fingerprint".into());
+        args.push(f.clone());
+    }
+    if opts.cli_insecure {
+        args.push("--insecure".into());
+    }
+    args.push("tray".to_string());
+    args.push("--wait-for-restart".to_string());
+    args
 }
 
 unsafe extern "system" fn client_tray_wndproc(

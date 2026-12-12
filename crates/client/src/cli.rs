@@ -7,7 +7,7 @@ use crate::shortcuts::{
     app_user_model_id, default_shortcuts_dir, generate_app_shortcuts,
     set_process_app_user_model_id, window_user_model_id,
 };
-use crate::tray::{ClientTrayOptions, run_tray};
+use crate::tray::{ClientTrayOptions, build_tray_restart_args, run_tray};
 use crate::viewer::run_viewer;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -38,7 +38,7 @@ const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
     version
 )]
 struct Cli {
-    #[arg(long)]
+    #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[arg(long)]
     host: Option<String>,
@@ -46,7 +46,11 @@ struct Cli {
     token: Option<String>,
     #[arg(long)]
     fingerprint: Option<String>,
-    #[arg(long, help = "Disable TLS certificate fingerprint verification for this run")]
+    #[arg(
+        long,
+        global = true,
+        help = "Disable TLS certificate fingerprint verification for this run"
+    )]
     insecure: bool,
     #[command(subcommand)]
     command: Commands,
@@ -190,12 +194,30 @@ fn init_logging(headless: bool, custom_log: Option<&Path>) {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
+fn write_headless_error(msg: &str) {
+    let err_path = default_log_dir().join("client-error.log");
+    if let Some(parent) = err_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&err_path) {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
 pub fn run(headless: bool) -> Result<()> {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     install_crypto_provider();
     cleanup_old_binaries();
 
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(err) => {
+            if headless && err.use_stderr() {
+                write_headless_error(&format!("CLI parse error: {err}"));
+            }
+            err.exit();
+        }
+    };
     let custom_log = match &cli.command {
         Commands::Tray { log_file, .. } => log_file.as_deref(),
         _ => None,
@@ -207,13 +229,7 @@ pub fn run(headless: bool) -> Result<()> {
         Err(err) => {
             if headless {
                 error!(?err, "window-controlw exited with error");
-                let err_path = default_log_dir().join("client-error.log");
-                if let Some(parent) = err_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&err_path) {
-                    let _ = writeln!(f, "{err:#}");
-                }
+                write_headless_error(&format!("{err:#}"));
             }
             Err(err)
         }
@@ -491,11 +507,15 @@ fn run_command(cli: Cli, headless: bool) -> Result<()> {
                 println!("Client update ({}): {}", version_display(), res.message);
                 if *restart_tray && res.updated {
                     let tray_exe = resolve_gui_sibling_exe(&current_exe, "window-controlw.exe");
-                    let mut tray_args = vec!["tray".to_string(), "--wait-for-restart".to_string()];
-                    if let Some(cfg_arg) = &cli.config {
-                        tray_args.push("--config".to_string());
-                        tray_args.push(cfg_arg.to_string_lossy().into_owned());
-                    }
+                    let tray_args = build_tray_restart_args(&ClientTrayOptions {
+                        config_path: cfg_path.clone(),
+                        cli_host: cli.host.clone(),
+                        cli_token: cli.token.clone(),
+                        cli_fingerprint: cli.fingerprint.clone(),
+                        cli_insecure: cli.insecure,
+                        wait_for_restart: true,
+                        headless: true,
+                    });
                     spawn_restarted_exe(&tray_exe, &tray_args, true)?;
                     println!("Launched updated tray from {}", tray_exe.display());
                 }
@@ -619,5 +639,84 @@ fn parse_hwnd(raw: &str) -> Result<u64> {
         trimmed
             .parse::<u64>()
             .with_context(|| format!("invalid HWND '{raw}'"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_restart_args_and_legacy_order_both_parse() {
+        let opts = ClientTrayOptions {
+            config_path: PathBuf::from(r"C:\Users\jtill\AppData\Roaming\window-control\client.toml"),
+            cli_host: Some("jorncomputer:7842".into()),
+            cli_token: Some("tok".into()),
+            cli_fingerprint: Some("aa:bb".into()),
+            cli_insecure: true,
+            wait_for_restart: true,
+            headless: true,
+        };
+        let mut argv = vec!["window-controlw.exe".to_string()];
+        argv.extend(build_tray_restart_args(&opts));
+
+        let parsed = Cli::try_parse_from(&argv).expect("parse new tray restart args");
+        assert_eq!(parsed.config, Some(opts.config_path.clone()));
+        assert_eq!(parsed.host.as_deref(), Some("jorncomputer:7842"));
+        assert_eq!(parsed.token.as_deref(), Some("tok"));
+        assert_eq!(parsed.fingerprint.as_deref(), Some("aa:bb"));
+        assert!(parsed.insecure);
+        assert!(matches!(
+            parsed.command,
+            Commands::Tray {
+                wait_for_restart: true,
+                ..
+            }
+        ));
+
+        // Legacy v0.4.0/v0.4.1 restart arg order must also succeed when upgrading into v0.4.2.
+        let legacy = Cli::try_parse_from([
+            "window-controlw.exe",
+            "tray",
+            "--wait-for-restart",
+            "--config",
+            r"C:\Users\jtill\AppData\Roaming\window-control\client.toml",
+        ])
+        .expect("parse legacy v0.4.0/v0.4.1 tray restart args");
+        assert_eq!(legacy.config, Some(opts.config_path));
+        assert!(matches!(
+            legacy.command,
+            Commands::Tray {
+                wait_for_restart: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn subcommands_with_host_token_fingerprint_flags_do_not_collide() {
+        let pair = Cli::try_parse_from([
+            "window-control",
+            "pair",
+            "--host",
+            "jorncomputer:7842",
+            "--token",
+            "abc",
+            "--fingerprint",
+            "11:22",
+        ])
+        .expect("parse pair");
+        assert!(matches!(pair.command, Commands::Pair { .. }));
+
+        let upd = Cli::try_parse_from(["window-control", "update", "--host", "--check"])
+            .expect("parse update --host --check");
+        assert!(matches!(
+            upd.command,
+            Commands::Update {
+                check: true,
+                remote_host: true,
+                ..
+            }
+        ));
     }
 }
