@@ -8,9 +8,9 @@ use crate::input::{InputInjector, focus_window};
 use crate::popup_tracker::{PopupChange, PopupTracker};
 use crate::screensaver::{ScreensaverGuard, ScreensaverManager};
 use crate::window_mgr::{
-    attach_or_launch_app, close_window, collect_process_tree_pids, extract_app_icon,
-    find_window_for_exe, get_window_cloaked, get_window_metadata, hwnd_from_u64, hwnd_to_u64,
-    is_window_responsive, is_window_valid, list_windows, resize_client_area,
+    attach_or_launch_app, close_window, collect_process_tree_pids, ensure_window_on_monitor,
+    extract_app_icon, find_window_for_exe, get_window_cloaked, get_window_metadata, hwnd_from_u64,
+    hwnd_to_u64, is_window_responsive, is_window_valid, list_windows, resize_client_area,
 };
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -340,6 +340,7 @@ async fn handle_connection(
                     prev.shutdown();
                 }
                 let Some(app_cfg) = config.apps.get(&app_id).cloned() else {
+                    warn!(%app_id, "client requested unknown app id");
                     let _ = event_tx.send(ControlEvent::Error {
                         message: format!("unknown app id '{app_id}'"),
                     });
@@ -370,6 +371,7 @@ async fn handle_connection(
                         {
                             Ok(stream) => active = Some(stream),
                             Err(err) => {
+                                warn!(%app_id, hwnd = format_args!("0x{hwnd_raw:x}"), ?err, "failed to start window stream");
                                 let _ = event_tx.send(ControlEvent::Error {
                                     message: format!("failed to start capture: {err:#}"),
                                 });
@@ -377,11 +379,13 @@ async fn handle_connection(
                         }
                     }
                     Ok(Err(err)) => {
+                        warn!(%app_id, ?err, "attach_or_launch_app failed");
                         let _ = event_tx.send(ControlEvent::Error {
                             message: format!("{err:#}"),
                         });
                     }
                     Err(err) => {
+                        warn!(%app_id, ?err, "attach task panicked");
                         let _ = event_tx.send(ControlEvent::Error {
                             message: format!("attach task panicked: {err}"),
                         });
@@ -417,6 +421,7 @@ async fn handle_connection(
                 {
                     Ok(stream) => active = Some(stream),
                     Err(err) => {
+                        warn!(hwnd = format_args!("0x{hwnd:x}"), ?err, "failed to attach window");
                         let _ = event_tx.send(ControlEvent::Error {
                             message: format!("failed to attach HWND 0x{hwnd:x}: {err:#}"),
                         });
@@ -661,6 +666,7 @@ async fn start_window_stream(
         if let (Some(w), Some(h)) = (initial_width, initial_height) {
             let _ = resize_client_area(hwnd, w, h);
         }
+        ensure_window_on_monitor(hwnd);
         let _ = focus_window(hwnd);
         let meta = get_window_metadata(hwnd, true)?;
         let cloaked = get_window_cloaked(hwnd);

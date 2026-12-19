@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-19
+
+### Fixed
+
+- Fixed right/bottom edges of streamed windows (e.g. GoodSync's top-right toolbar button) getting clipped/blanked after resizing or attaching near a monitor boundary: `resize_client_area` now shifts the window to keep its visible DWM frame inside the monitor's work area (`clamp_window_pos_to_bounds` / `GetMonitorInfoW`), and `start_window_stream` calls `ensure_window_on_monitor` on attach so already-offscreen windows are pulled back inside the monitor bounds (also keeping `SetCursorPos` able to click those controls).
+- Increased `attach_or_launch_app` cold-launch window wait timeout from 12s to 30s and added host-side `info!`/`warn!` logging for launched apps and `AttachApp`/`AttachWindow` failures in `crates/host/src/window_mgr.rs` and `crates/host/src/session.rs`.
+
 ## [0.5.0] - 2026-12-19
 
 ### Added

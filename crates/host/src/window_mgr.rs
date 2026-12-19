@@ -5,13 +5,14 @@ use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
-use tracing::debug;
+use tracing::{debug, info};
 use window_control_protocol::{WindowEntry, WindowIcon, WindowMetadata};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, DIB_RGB_COLORS, DeleteObject,
-    GetDC, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ, ReleaseDC,
+    GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, HBITMAP, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromWindow, ReleaseDC,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -28,9 +29,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassLongPtrW, GetClassNameW, GetClientRect, GetIconInfo, GetWindow, GetWindowLongW,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HICON,
     ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsHungAppWindow, IsIconic, IsWindow,
-    IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos, ShowWindowAsync,
-    WM_CLOSE, WM_GETICON, WM_NULL, WS_EX_TOOLWINDOW,
+    IsWindowVisible, IsZoomed, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos,
+    ShowWindowAsync, WM_CLOSE, WM_GETICON, WM_NULL, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -366,9 +367,9 @@ pub fn attach_or_launch_app(app: &ConfiguredApp) -> Result<HWND> {
     let child = cmd
         .spawn()
         .with_context(|| format!("launch '{}' ({})", app.name, app.exe))?;
-    debug!(app = %app.name, pid = child.id(), "launched app, waiting for window");
+    info!(app = %app.name, pid = child.id(), "launched app, waiting for window");
 
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if let Some(hwnd) = find_window_for_exe(&app.exe) {
             ensure_restored(hwnd);
@@ -376,6 +377,13 @@ pub fn attach_or_launch_app(app: &ConfiguredApp) -> Result<HWND> {
                 && w >= 64
                 && h >= 64
             {
+                info!(
+                    app = %app.name,
+                    hwnd = format_args!("0x{:x}", hwnd_to_u64(hwnd)),
+                    width = w,
+                    height = h,
+                    "found launched app window"
+                );
                 return Ok(hwnd);
             }
         }
@@ -453,6 +461,124 @@ pub fn compute_client_crop(
     }
 }
 
+/// Adjusts an outer window origin `(win_x, win_y)` so its visible frame
+/// (excluding invisible DWM resize borders given by `insets = (left, top, right, bottom)`)
+/// stays inside `bounds = (left, top, right, bottom)`.
+pub fn clamp_window_pos_to_bounds(
+    win_x: i32,
+    win_y: i32,
+    win_w: i32,
+    win_h: i32,
+    insets: (i32, i32, i32, i32),
+    bounds: (i32, i32, i32, i32),
+) -> (i32, i32, bool) {
+    let (inset_l, inset_t, inset_r, inset_b) = insets;
+    let (b_left, b_top, b_right, b_bottom) = bounds;
+    let vis_left = win_x + inset_l;
+    let vis_top = win_y + inset_t;
+    let vis_w = (win_w - inset_l - inset_r).max(0);
+    let vis_h = (win_h - inset_t - inset_b).max(0);
+
+    let max_left = (b_right - vis_w).max(b_left);
+    let max_top = (b_bottom - vis_h).max(b_top);
+    let new_vis_left = vis_left.clamp(b_left, max_left);
+    let new_vis_top = vis_top.clamp(b_top, max_top);
+
+    let new_win_x = new_vis_left - inset_l;
+    let new_win_y = new_vis_top - inset_t;
+    let moved = new_win_x != win_x || new_win_y != win_y;
+    (new_win_x, new_win_y, moved)
+}
+
+fn get_window_frame_insets(hwnd: HWND, win_rect: &RECT) -> (i32, i32, i32, i32) {
+    let mut dwm_rect = RECT::default();
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut dwm_rect as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    }
+    .is_ok();
+    if !ok {
+        return (0, 0, 0, 0);
+    }
+    (
+        (dwm_rect.left - win_rect.left).max(0),
+        (dwm_rect.top - win_rect.top).max(0),
+        (win_rect.right - dwm_rect.right).max(0),
+        (win_rect.bottom - dwm_rect.bottom).max(0),
+    )
+}
+
+fn get_monitor_bounds(hwnd: HWND, use_work_area: bool) -> Option<(i32, i32, i32, i32)> {
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if hmon.0.is_null() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(hmon, &mut info) }.as_bool() {
+        return None;
+    }
+    let r = if use_work_area {
+        info.rcWork
+    } else {
+        info.rcMonitor
+    };
+    Some((r.left, r.top, r.right, r.bottom))
+}
+
+/// Shifts a non-maximized, non-minimized window back onto its nearest monitor if
+/// any edge of its visible DWM frame extends outside the monitor bounds (which
+/// causes `Windows.Graphics.Capture` to clip/blank the offscreen region and
+/// blocks `SetCursorPos` from reaching those controls).
+pub fn ensure_window_on_monitor(hwnd: HWND) {
+    if !is_window_valid(hwnd)
+        || unsafe { IsIconic(hwnd) }.as_bool()
+        || unsafe { IsZoomed(hwnd) }.as_bool()
+    {
+        return;
+    }
+    let mut win_rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_err() {
+        return;
+    }
+    let Some(bounds) = get_monitor_bounds(hwnd, false) else {
+        return;
+    };
+    let insets = get_window_frame_insets(hwnd, &win_rect);
+    let win_w = win_rect.right - win_rect.left;
+    let win_h = win_rect.bottom - win_rect.top;
+    let (new_x, new_y, moved) =
+        clamp_window_pos_to_bounds(win_rect.left, win_rect.top, win_w, win_h, insets, bounds);
+    if moved {
+        info!(
+            hwnd = format_args!("0x{:x}", hwnd_to_u64(hwnd)),
+            old_x = win_rect.left,
+            old_y = win_rect.top,
+            new_x,
+            new_y,
+            ?bounds,
+            "shifting partially offscreen window back inside monitor bounds"
+        );
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                new_x,
+                new_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            )
+        };
+    }
+}
+
 pub fn resize_client_area(hwnd: HWND, target_w: u32, target_h: u32) -> Result<()> {
     if !is_window_valid(hwnd) {
         bail!("cannot resize closed window");
@@ -468,16 +594,62 @@ pub fn resize_client_area(hwnd: HWND, target_w: u32, target_h: u32) -> Result<()
 
     let nc_w = (win_rect.right - win_rect.left) - (client_rect.right - client_rect.left);
     let nc_h = (win_rect.bottom - win_rect.top) - (client_rect.bottom - client_rect.top);
+    let new_win_w = clamped_w + nc_w.max(0);
+    let new_win_h = clamped_h + nc_h.max(0);
+
+    let (pos_x, pos_y, flags) = if !unsafe { IsZoomed(hwnd) }.as_bool()
+        && let Some(work_bounds) = get_monitor_bounds(hwnd, true)
+    {
+        let insets = get_window_frame_insets(hwnd, &win_rect);
+        let (clamped_x, clamped_y, moved) = clamp_window_pos_to_bounds(
+            win_rect.left,
+            win_rect.top,
+            new_win_w,
+            new_win_h,
+            insets,
+            work_bounds,
+        );
+        if moved {
+            debug!(
+                hwnd = format_args!("0x{:x}", hwnd_to_u64(hwnd)),
+                old_x = win_rect.left,
+                old_y = win_rect.top,
+                new_x = clamped_x,
+                new_y = clamped_y,
+                new_win_w,
+                new_win_h,
+                ?work_bounds,
+                "clamping resized window position inside monitor work area"
+            );
+            (
+                clamped_x,
+                clamped_y,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            )
+        } else {
+            (
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            )
+        }
+    } else {
+        (
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        )
+    };
 
     unsafe {
         SetWindowPos(
             hwnd,
             None,
-            0,
-            0,
-            clamped_w + nc_w.max(0),
-            clamped_h + nc_h.max(0),
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            pos_x,
+            pos_y,
+            new_win_w,
+            new_win_h,
+            flags,
         )
     }
     .context("SetWindowPos resize")?;
@@ -725,6 +897,34 @@ mod tests {
         assert_eq!(get_window_cloaked(null), 0);
         assert!(!is_window_responsive(null, 50));
         assert!(!is_window_owned_by_root(null, null));
+    }
+
+    #[test]
+    fn clamp_window_pos_keeps_visible_frame_on_monitor() {
+        // Exact GoodSync case on 5120x1440 monitor with 48px taskbar.
+        assert_eq!(
+            clamp_window_pos_to_bounds(3296, 16, 1936, 1150, (7, 0, 7, 7), (0, 0, 5120, 1392)),
+            (3191, 16, true)
+        );
+        // Window already inside bounds does not move.
+        assert_eq!(
+            clamp_window_pos_to_bounds(100, 50, 1280, 720, (7, 0, 7, 7), (0, 0, 5120, 1392)),
+            (100, 50, false)
+        );
+        // Overflow past left/top/bottom clamps cleanly accounting for invisible borders.
+        assert_eq!(
+            clamp_window_pos_to_bounds(-50, -20, 814, 1407, (7, 0, 7, 7), (0, 0, 5120, 1392)),
+            (-7, 0, true)
+        );
+        assert_eq!(
+            clamp_window_pos_to_bounds(100, 600, 814, 907, (7, 0, 7, 7), (0, 0, 5120, 1392)),
+            (100, 492, true)
+        );
+        // Window larger than work area anchors visible top-left to bounds origin.
+        assert_eq!(
+            clamp_window_pos_to_bounds(200, 100, 2000, 1500, (7, 0, 7, 7), (0, 0, 1920, 1040)),
+            (-7, 0, true)
+        );
     }
 
     #[test]
