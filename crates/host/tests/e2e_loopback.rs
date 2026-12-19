@@ -240,7 +240,10 @@ async fn e2e_quic_wgc_h264_loopback() {
         .expect("read AppIcons")
     {
         ControlEvent::AppIcons { apps } => {
+            assert!(apps.iter().any(|a| a.id == "album-fixer"));
             assert!(apps.iter().any(|a| a.id == "aurora"));
+            assert!(apps.iter().any(|a| a.id == "flipside"));
+            assert!(apps.iter().any(|a| a.id == "forever"));
             assert!(apps.iter().any(|a| a.id == "goodsync"));
             assert!(apps.iter().any(|a| a.id == "totalcmd"));
         }

@@ -101,6 +101,16 @@ pub fn generate_auth_token() -> String {
 pub fn default_apps() -> BTreeMap<String, ConfiguredApp> {
     let mut apps = BTreeMap::new();
     apps.insert(
+        "album-fixer".into(),
+        ConfiguredApp {
+            name: "Album Fixer".into(),
+            exe: r"C:\Users\jtill\AppData\Local\Album Fixer\album-fixer.exe".into(),
+            args: Vec::new(),
+            working_dir: None,
+            capture_mode: CaptureMode::Client,
+        },
+    );
+    apps.insert(
         "aurora".into(),
         ConfiguredApp {
             name: "Aurora".into(),
@@ -115,6 +125,26 @@ pub fn default_apps() -> BTreeMap<String, ConfiguredApp> {
         ConfiguredApp {
             name: "Aurora NG".into(),
             exe: r"C:\Users\jtill\AppData\Local\Programs\Aurora NG\Aurora NG.exe".into(),
+            args: Vec::new(),
+            working_dir: None,
+            capture_mode: CaptureMode::Client,
+        },
+    );
+    apps.insert(
+        "flipside".into(),
+        ConfiguredApp {
+            name: "Flipside".into(),
+            exe: r"C:\Users\jtill\AppData\Local\Flipside\flipside.exe".into(),
+            args: Vec::new(),
+            working_dir: None,
+            capture_mode: CaptureMode::Client,
+        },
+    );
+    apps.insert(
+        "forever".into(),
+        ConfiguredApp {
+            name: "Forever".into(),
+            exe: r"C:\Users\jtill\AppData\Local\Forever\forever.exe".into(),
             args: Vec::new(),
             working_dir: None,
             capture_mode: CaptureMode::Client,
@@ -225,8 +255,11 @@ mod tests {
         let (cfg, created) = HostConfig::load_or_create(&path).expect("create config");
         assert!(created);
         assert_eq!(cfg.auth_token.len(), 32);
+        assert!(cfg.apps.contains_key("album-fixer"));
         assert!(cfg.apps.contains_key("aurora"));
         assert!(cfg.apps.contains_key("aurora-ng"));
+        assert!(cfg.apps.contains_key("flipside"));
+        assert!(cfg.apps.contains_key("forever"));
         assert!(cfg.apps.contains_key("goodsync"));
         assert!(cfg.apps.contains_key("music-library"));
         assert!(cfg.apps.contains_key("totalcmd"));
