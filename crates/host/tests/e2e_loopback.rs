@@ -241,6 +241,7 @@ async fn e2e_quic_wgc_h264_loopback() {
     {
         ControlEvent::AppIcons { apps } => {
             assert!(apps.iter().any(|a| a.id == "aurora"));
+            assert!(apps.iter().any(|a| a.id == "goodsync"));
             assert!(apps.iter().any(|a| a.id == "totalcmd"));
         }
         other => panic!("expected AppIcons, got {other:?}"),

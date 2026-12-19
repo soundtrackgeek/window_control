@@ -6,10 +6,10 @@ Instead of pulling over your entire desktop with RDP or locking your active cons
 
 ---
 
-## Features (v0.4.2)
+## Features (v0.5.0)
 
 - **System Tray Launcher (`window-control tray` / `window-controlw.exe`):** Persistent Windows notification-area launcher on `Keiya` with zero console window, live configured-app status (`●` running / `○` stopped), `Open Windows` submenu, Start Menu shortcut creation, and integrated Git updates for both Client and Host. Host also supports a companion tray icon via `window-control-hostw.exe serve` (or `--tray`).
-- **Taskbar `.lnk` Shortcuts & Per-App Grouping (`window-control create-shortcuts`):** Extracts app icons on the host even for stopped apps (`GetAppIcons`), writes 32-bit BGRA `.ico` files into `%APPDATA%\window-control\icons\`, and generates `.lnk` shortcuts (`IShellLinkW` + `IPropertyStore` `PKEY_AppUserModel_ID`) targeting `window-controlw.exe`. Setting `WindowControl.App.<app_id>` via `SetCurrentProcessExplicitAppUserModelID` before window creation lets Windows pin and group Aurora, Aurora NG, Music Library, and Total Commander as separate taskbar icons.
+- **Taskbar `.lnk` Shortcuts & Per-App Grouping (`window-control create-shortcuts`):** Extracts app icons on the host even for stopped apps (`GetAppIcons`), writes 32-bit BGRA `.ico` files into `%APPDATA%\window-control\icons\`, and generates `.lnk` shortcuts (`IShellLinkW` + `IPropertyStore` `PKEY_AppUserModel_ID`) targeting `window-controlw.exe`. Setting `WindowControl.App.<app_id>` via `SetCurrentProcessExplicitAppUserModelID` before window creation lets Windows pin and group Aurora, Aurora NG, GoodSync, Music Library, and Total Commander as separate taskbar icons.
 - **Interactive Logon Auto-Start (`install-autostart` / `uninstall-autostart` / `autostart-status`):** Configures Task Scheduler `LogonTrigger` (`InteractiveToken` in Session 1, no idle or execution timeout, auto-restart on failure) running `window-control-hostw.exe serve` (`\WindowControlHost`) on `JornComputer` and `window-controlw.exe tray` (`\WindowControlTray`) on `Keiya`, logging to `%APPDATA%\window-control\host.log` and `client.log`.
 - **Git Self-Updating & Safe Live Binary Restart (`update`):** Checks `git fetch` / commit delta against `origin/master`, pulls fast-forward commits (`--ff-only`), rebuilds release binaries with `cargo build --release`, swaps running/locked `.exe` binaries safely via `.old` rename + rollback (cleaned up on startup), and cleanly shuts down and restarts host/tray (`--host` / `--all` supported directly from `Keiya` — Host updates before Client).
 - **QUIC Transport & Pinned TLS:** Built on `quinn` + `rustls` (TLS 1.3). First run generates a self-signed host certificate and 32-char auth token; clients verify the host's SHA-256 certificate fingerprint (with optional Trust-On-First-Use pairing).
@@ -120,6 +120,7 @@ Open a configured app (attaches if running, or launches if stopped):
 ```powershell
 window-control.exe open aurora
 window-control.exe open aurora-ng
+window-control.exe open goodsync
 window-control.exe open music-library
 window-control.exe open totalcmd
 ```
@@ -180,6 +181,12 @@ exe = "C:\\Users\\jtill\\AppData\\Local\\Programs\\Aurora NG\\Aurora NG.exe"
 args = []
 capture_mode = "client"
 
+[apps.goodsync]
+name = "GoodSync"
+exe = "C:\\Program Files\\Siber Systems\\GoodSync\\GoodSync.exe"
+args = []
+capture_mode = "client"
+
 [apps.music-library]
 name = "Music Library"
 exe = "C:\\Users\\jtill\\AppData\\Local\\Music Library\\music-library.exe"
@@ -216,7 +223,7 @@ git_repo_url = "https://github.com/soundtrackgeek/window_control.git"
 git_branch = "master"
 ```
 
-All `audio_*`, `mute_host_during_stream`, `clipboard_sync`, `cursor_sync`, `popup_mirroring`, `repo_dir`, `git_*`, and `auto_check_updates` fields default cleanly when loading existing `0.1.x`–`0.3.x` config files (`#[serde(default)]`). Wire protocol `v4` (`PROTOCOL_VERSION = 4`) expects matching `0.4.0` host and client binaries.
+All `audio_*`, `mute_host_during_stream`, `clipboard_sync`, `cursor_sync`, `popup_mirroring`, `repo_dir`, `git_*`, and `auto_check_updates` fields default cleanly when loading existing `0.1.x`–`0.3.x` config files (`#[serde(default)]`). Wire protocol `v4` (`PROTOCOL_VERSION = 4`) expects matching `0.4.x`–`0.5.x` host and client binaries.
 
 ---
 

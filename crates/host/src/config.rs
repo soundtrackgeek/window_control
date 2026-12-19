@@ -121,6 +121,16 @@ pub fn default_apps() -> BTreeMap<String, ConfiguredApp> {
         },
     );
     apps.insert(
+        "goodsync".into(),
+        ConfiguredApp {
+            name: "GoodSync".into(),
+            exe: r"C:\Program Files\Siber Systems\GoodSync\GoodSync.exe".into(),
+            args: Vec::new(),
+            working_dir: None,
+            capture_mode: CaptureMode::Client,
+        },
+    );
+    apps.insert(
         "music-library".into(),
         ConfiguredApp {
             name: "Music Library".into(),
@@ -217,6 +227,7 @@ mod tests {
         assert_eq!(cfg.auth_token.len(), 32);
         assert!(cfg.apps.contains_key("aurora"));
         assert!(cfg.apps.contains_key("aurora-ng"));
+        assert!(cfg.apps.contains_key("goodsync"));
         assert!(cfg.apps.contains_key("music-library"));
         assert!(cfg.apps.contains_key("totalcmd"));
 
