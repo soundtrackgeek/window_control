@@ -22,10 +22,10 @@ pub use icon::{default_app_icon, encode_rgba_to_ico};
 pub use messages::{
     ALPN, APP_VERSION, AUDIO_CHANNELS, AUDIO_FLAG_SILENCE, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE,
     AppEntry, AppIconEntry, AudioCodec, AudioConfig, AudioFrameHeader, AudioStreamInfo,
-    ClipboardData, ControlEvent, ControlRequest, CursorShape, DEFAULT_PORT, GIT_COMMIT,
-    GIT_FULL_COMMIT, InputEvent, MouseButton, PROTOCOL_VERSION, PopupInfo, RoutedInput,
-    STREAM_KIND_AUDIO, STREAM_KIND_POPUP_VIDEO, STREAM_KIND_VIDEO, UpdateResult, UpdateStatus,
-    VIDEO_FLAG_KEYFRAME, VideoFrameHeader, WindowEntry, WindowIcon, WindowMetadata,
+    ClipboardData, CloseResult, ControlEvent, ControlRequest, CursorShape, DEFAULT_PORT,
+    GIT_COMMIT, GIT_FULL_COMMIT, InputEvent, MouseButton, PROTOCOL_VERSION, PopupInfo,
+    RoutedInput, STREAM_KIND_AUDIO, STREAM_KIND_POPUP_VIDEO, STREAM_KIND_VIDEO, UpdateResult,
+    UpdateStatus, VIDEO_FLAG_KEYFRAME, VideoFrameHeader, WindowEntry, WindowIcon, WindowMetadata,
     version_display,
 };
 pub use tls::{

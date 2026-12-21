@@ -224,10 +224,12 @@ async fn e2e_quic_wgc_h264_loopback() {
         ControlEvent::Welcome {
             host_version,
             host_commit,
+            host_elevated,
             ..
         } => {
             assert_eq!(host_version.as_deref(), Some(APP_VERSION));
             assert_eq!(host_commit.as_deref(), Some(GIT_COMMIT));
+            assert!(host_elevated.is_some());
         }
         other => panic!("expected Welcome, got {other:?}"),
     }
@@ -423,6 +425,128 @@ async fn e2e_quic_wgc_h264_loopback() {
     }
 
     conn.close(0u32.into(), b"e2e done");
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn e2e_close_window_graceful_and_force() {
+    enable_per_monitor_dpi_awareness();
+    install_crypto_provider();
+
+    let (hwnd_graceful, mut guard_graceful) = spawn_child_test_window();
+    let (hwnd_force, mut guard_force) = spawn_child_test_window();
+
+    let tmp = std::env::temp_dir().join(format!("wc_e2e_close_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let cert_path = tmp.join("host-cert.der");
+    let key_path = tmp.join("host-key.der");
+    let (cert, key, fp) =
+        load_or_generate_host_cert(&cert_path, &key_path, &[]).expect("generate cert");
+
+    let cfg = HostConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        cert_path,
+        key_path,
+        fps: 30,
+        bitrate_kbps: 6000,
+        ..Default::default()
+    };
+    let auth_token = cfg.auth_token.clone();
+
+    let server_cfg = build_server_config(cert, key).expect("server cfg");
+    let server_ep =
+        quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse::<SocketAddr>().unwrap())
+            .expect("bind server");
+    let server_addr = server_ep.local_addr().expect("server addr");
+    let server_task = tokio::spawn(run_server(server_ep, Arc::new(cfg)));
+
+    let client_cfg = build_client_config(Some(fp), None).expect("client cfg");
+    let mut client_ep =
+        quinn::Endpoint::client("127.0.0.1:0".parse::<SocketAddr>().unwrap()).expect("client ep");
+    client_ep.set_default_client_config(client_cfg);
+
+    let conn = client_ep
+        .connect(server_addr, "localhost")
+        .expect("connect")
+        .await
+        .expect("QUIC handshake");
+
+    let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await.expect("open bi");
+    write_json_message(
+        &mut ctrl_send,
+        &ControlRequest::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            auth_token,
+            client_name: "e2e-close-test".into(),
+        },
+    )
+    .await
+    .expect("send Hello");
+    let _ = read_json_message::<_, ControlEvent>(&mut ctrl_recv)
+        .await
+        .expect("read Welcome");
+
+    write_json_message(
+        &mut ctrl_send,
+        &ControlRequest::CloseWindow {
+            hwnd: hwnd_graceful,
+            force: false,
+        },
+    )
+    .await
+    .expect("send graceful CloseWindow");
+    match read_json_message::<_, ControlEvent>(&mut ctrl_recv)
+        .await
+        .expect("read graceful CloseResult")
+    {
+        ControlEvent::CloseResult { result } => {
+            assert_eq!(result.closed_count, 1);
+            assert!(!result.forced);
+            assert!(!result.still_open);
+        }
+        other => panic!("expected CloseResult, got {other:?}"),
+    }
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = guard_graceful.child.try_wait().expect("try_wait") {
+            assert!(status.success(), "graceful child exited with {status}");
+            break;
+        }
+        assert!(Instant::now() < wait_deadline, "graceful child did not exit");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    write_json_message(
+        &mut ctrl_send,
+        &ControlRequest::CloseWindow {
+            hwnd: hwnd_force,
+            force: true,
+        },
+    )
+    .await
+    .expect("send force CloseWindow");
+    match read_json_message::<_, ControlEvent>(&mut ctrl_recv)
+        .await
+        .expect("read force CloseResult")
+    {
+        ControlEvent::CloseResult { result } => {
+            assert!(result.closed_count >= 1);
+            assert!(result.forced);
+            assert!(!result.still_open);
+        }
+        other => panic!("expected force CloseResult, got {other:?}"),
+    }
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if guard_force.child.try_wait().expect("try_wait").is_some() {
+            break;
+        }
+        assert!(Instant::now() < wait_deadline, "force child did not exit");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    conn.close(0u32.into(), b"e2e close done");
     server_task.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -9,10 +9,10 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use window_control_audio::{AudioDecoder, AudioPlayer, SAMPLES_PER_FRAME};
 use window_control_protocol::{
-    AppEntry, AppIconEntry, AudioStreamInfo, ClipboardData, ControlEvent, ControlRequest,
-    CursorShape, DEFAULT_PORT, PROTOCOL_VERSION, PopupInfo, RoutedInput, STREAM_KIND_AUDIO,
-    STREAM_KIND_POPUP_VIDEO, STREAM_KIND_VIDEO, UpdateResult, UpdateStatus, WindowEntry,
-    WindowMetadata, build_client_config, read_audio_frame, read_json_message,
+    AppEntry, AppIconEntry, AudioStreamInfo, ClipboardData, CloseResult, ControlEvent,
+    ControlRequest, CursorShape, DEFAULT_PORT, PROTOCOL_VERSION, PopupInfo, RoutedInput,
+    STREAM_KIND_AUDIO, STREAM_KIND_POPUP_VIDEO, STREAM_KIND_VIDEO, UpdateResult, UpdateStatus,
+    WindowEntry, WindowMetadata, build_client_config, read_audio_frame, read_json_message,
     read_popup_stream_hwnd, read_stream_kind, read_video_frame, write_json_message,
 };
 use window_control_video::{DecodedFrame, MfH264Decoder};
@@ -64,6 +64,7 @@ pub struct ConnectedHost {
     pub host_name: String,
     pub host_version: Option<String>,
     pub host_commit: Option<String>,
+    pub host_elevated: Option<bool>,
     pub observed_fingerprint: Option<String>,
 }
 
@@ -138,18 +139,19 @@ pub async fn connect_and_auth(
     )
     .await?;
 
-    let (host_name, host_version, host_commit) =
+    let (host_name, host_version, host_commit, host_elevated) =
         match read_json_message::<_, ControlEvent>(&mut ctrl_recv).await? {
             ControlEvent::Welcome {
                 protocol_version,
                 host_name,
                 host_version,
                 host_commit,
+                host_elevated,
             } => {
                 if protocol_version != PROTOCOL_VERSION {
                     bail!("protocol mismatch: host={protocol_version}, client={PROTOCOL_VERSION}");
                 }
-                (host_name, host_version, host_commit)
+                (host_name, host_version, host_commit, host_elevated)
             }
             ControlEvent::AuthError { message } => bail!("authentication rejected: {message}"),
             other => bail!("unexpected handshake response: {other:?}"),
@@ -164,6 +166,7 @@ pub async fn connect_and_auth(
         host_name,
         host_version,
         host_commit,
+        host_elevated,
         observed_fingerprint,
     })
 }
@@ -210,6 +213,43 @@ pub async fn trigger_host_update(host: &mut ConnectedHost, force: bool) -> Resul
         ControlEvent::UpdateResult { result } => Ok(result),
         ControlEvent::Error { message } => bail!("host error: {message}"),
         other => bail!("unexpected response to TriggerUpdate: {other:?}"),
+    }
+}
+
+pub async fn close_remote_app(
+    host: &mut ConnectedHost,
+    app_id: &str,
+    force: bool,
+) -> Result<CloseResult> {
+    write_json_message(
+        &mut host.ctrl_send,
+        &ControlRequest::CloseApp {
+            app_id: app_id.to_owned(),
+            force,
+        },
+    )
+    .await?;
+    match read_json_message::<_, ControlEvent>(&mut host.ctrl_recv).await? {
+        ControlEvent::CloseResult { result } => Ok(result),
+        ControlEvent::Error { message } => bail!("{message}"),
+        other => bail!("unexpected response to CloseApp: {other:?}"),
+    }
+}
+
+pub async fn close_remote_window(
+    host: &mut ConnectedHost,
+    hwnd: u64,
+    force: bool,
+) -> Result<CloseResult> {
+    write_json_message(
+        &mut host.ctrl_send,
+        &ControlRequest::CloseWindow { hwnd, force },
+    )
+    .await?;
+    match read_json_message::<_, ControlEvent>(&mut host.ctrl_recv).await? {
+        ControlEvent::CloseResult { result } => Ok(result),
+        ControlEvent::Error { message } => bail!("{message}"),
+        other => bail!("unexpected response to CloseWindow: {other:?}"),
     }
 }
 

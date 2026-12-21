@@ -6,19 +6,27 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, info};
-use window_control_protocol::{WindowEntry, WindowIcon, WindowMetadata};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
+use window_control_protocol::{CloseResult, WindowEntry, WindowIcon, WindowMetadata};
+use windows::Win32::Foundation::{
+    CloseHandle, E_ACCESSDENIED, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, DIB_RGB_COLORS, DeleteObject,
     GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, HBITMAP, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
     MONITORINFO, MonitorFromWindow, ReleaseDC,
 };
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+    TerminateProcess,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -33,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos,
     ShowWindowAsync, WM_CLOSE, WM_GETICON, WM_NULL, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, Error as WinError, HRESULT, PWSTR};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CropRect {
@@ -220,6 +228,110 @@ pub fn get_process_exe(pid: u32) -> String {
     }
 }
 
+fn is_token_elevated(proc_handle: HANDLE) -> bool {
+    let mut token = HANDLE::default();
+    if unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token) }.is_err() {
+        return false;
+    }
+    let result = (|| {
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+        }
+        .is_ok()
+            && elev.TokenIsElevated != 0
+        {
+            return true;
+        }
+
+        let mut needed = 0u32;
+        let _ = unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed) };
+        if needed == 0 {
+            return false;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                Some(buf.as_mut_ptr().cast()),
+                needed,
+                &mut needed,
+            )
+        }
+        .is_err()
+        {
+            return false;
+        }
+        let label = unsafe { &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
+        if label.Label.Sid.0.is_null() {
+            return false;
+        }
+        let sub_count = unsafe { *GetSidSubAuthorityCount(label.Label.Sid) };
+        if sub_count == 0 {
+            return false;
+        }
+        let rid = unsafe { *GetSidSubAuthority(label.Label.Sid, u32::from(sub_count - 1)) };
+        rid >= 0x3000
+    })();
+    let _ = unsafe { CloseHandle(token) };
+    result
+}
+
+pub fn is_current_process_elevated() -> bool {
+    is_token_elevated(unsafe { GetCurrentProcess() })
+}
+
+pub fn is_process_elevated(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return false;
+    };
+    let elevated = is_token_elevated(handle);
+    let _ = unsafe { CloseHandle(handle) };
+    elevated
+}
+
+pub fn is_protected_force_close_exe(exe_path: &str) -> bool {
+    let file_name = exe_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(exe_path)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        file_name.as_str(),
+        "explorer.exe"
+            | "csrss.exe"
+            | "wininit.exe"
+            | "winlogon.exe"
+            | "lsass.exe"
+            | "services.exe"
+            | "smss.exe"
+            | "dwm.exe"
+            | "system"
+    )
+}
+
+fn is_access_denied(err: &WinError) -> bool {
+    err.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) || err.code() == E_ACCESSDENIED
+}
+
+fn uipi_close_error(label: &str, pid: u32, action: &str) -> anyhow::Error {
+    anyhow!(
+        "Cannot {action} elevated app '{label}' (PID {pid}) because window-control-host is not running elevated. Run 'window-control-host install-autostart --elevated' from an elevated PowerShell on the host and restart it."
+    )
+}
+
 pub fn get_client_rect_screen(hwnd: HWND) -> Option<(i32, i32, u32, u32)> {
     let mut client = RECT::default();
     unsafe { GetClientRect(hwnd, &mut client) }.ok()?;
@@ -276,6 +388,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if exe.is_empty() {
         return BOOL(1);
     }
+    let elevated = is_process_elevated(pid);
     state.entries.push((
         hwnd,
         WindowEntry {
@@ -286,6 +399,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
             width,
             height,
             minimized,
+            elevated,
         },
     ));
     BOOL(1)
@@ -329,6 +443,59 @@ pub fn find_window_for_exe(exe_path: &str) -> Option<HWND> {
             (uncloaked, responsive, u8::from(unowned), non_min, area)
         })
         .map(|(hwnd, _)| hwnd)
+}
+
+pub fn find_windows_for_exe(exe_path: &str) -> Vec<HWND> {
+    let target = normalize_exe_path(exe_path);
+    let mut state = EnumWindowsState {
+        entries: Vec::new(),
+    };
+    let _ = unsafe {
+        EnumWindows(
+            Some(enum_windows_cb),
+            LPARAM(&mut state as *mut EnumWindowsState as isize),
+        )
+    };
+
+    state
+        .entries
+        .into_iter()
+        .filter(|(_, entry)| normalize_exe_path(&entry.exe) == target)
+        .map(|(hwnd, _)| hwnd)
+        .collect()
+}
+
+pub fn find_pids_for_exe(exe_path: &str) -> Vec<u32> {
+    let target = normalize_exe_path(exe_path);
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let self_pid = std::process::id();
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return Vec::new();
+    };
+    let mut pids = Vec::new();
+    let mut seen = HashSet::new();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok() {
+        loop {
+            let pid = entry.th32ProcessID;
+            if pid != 0 && pid != self_pid && seen.insert(pid) {
+                let exe = get_process_exe(pid);
+                if !exe.is_empty() && normalize_exe_path(&exe) == target {
+                    pids.push(pid);
+                }
+            }
+            if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+    let _ = unsafe { CloseHandle(snapshot) };
+    pids
 }
 
 pub fn ensure_restored(hwnd: HWND) {
@@ -657,9 +824,207 @@ pub fn resize_client_area(hwnd: HWND, target_w: u32, target_h: u32) -> Result<()
 }
 
 pub fn close_window(hwnd: HWND) {
-    if is_window_valid(hwnd) {
-        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    let _ = close_window_checked(hwnd);
+}
+
+pub fn close_window_checked(hwnd: HWND) -> Result<()> {
+    if !is_window_valid(hwnd) {
+        return Ok(());
     }
+    let pid = get_window_pid(hwnd);
+    let title = get_window_title(hwnd);
+    let label = if title.trim().is_empty() {
+        format!("0x{:x}", hwnd_to_u64(hwnd))
+    } else {
+        title
+    };
+    let target_elevated = is_process_elevated(pid);
+    let host_elevated = is_current_process_elevated();
+    if target_elevated && !host_elevated {
+        return Err(uipi_close_error(&label, pid, "close"));
+    }
+    if let Err(err) = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+        if is_access_denied(&err) {
+            return Err(uipi_close_error(&label, pid, "close"));
+        }
+        return Err(err).with_context(|| format!("PostMessageW(WM_CLOSE) failed for '{label}'"));
+    }
+    Ok(())
+}
+
+pub fn close_windows_gracefully(hwnds: &[HWND], label: &str, timeout: Duration) -> Result<CloseResult> {
+    let mut posted = Vec::new();
+    let mut first_err: Option<anyhow::Error> = None;
+
+    for &hwnd in hwnds {
+        if !is_window_valid(hwnd) {
+            continue;
+        }
+        match close_window_checked(hwnd) {
+            Ok(()) => posted.push(hwnd),
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+
+    if posted.is_empty() {
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        return Ok(CloseResult {
+            closed_count: 0,
+            forced: false,
+            still_open: false,
+            message: format!("'{label}' is not running"),
+        });
+    }
+
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if posted.iter().all(|&h| !is_window_valid(h)) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    let closed_count = posted.iter().filter(|&&h| !is_window_valid(h)).count() as u32;
+    let remaining = posted.len() as u32 - closed_count;
+    let still_open = remaining > 0;
+    let message = if let Some(err) = first_err {
+        format!("Closed {closed_count} window(s) of '{label}', but another failed: {err}")
+    } else if !still_open {
+        format!("Closed '{label}' ({closed_count} window(s))")
+    } else {
+        format!(
+            "Sent close request to '{label}', but {remaining} window(s) remained open (unsaved prompt, tray-minimize, or hung app). Use Force Close to terminate it."
+        )
+    };
+    Ok(CloseResult {
+        closed_count,
+        forced: false,
+        still_open,
+        message,
+    })
+}
+
+pub fn force_terminate_pids(root_pids: &[u32], label: &str) -> Result<CloseResult> {
+    let self_pid = std::process::id();
+    let mut roots = Vec::new();
+    let mut seen_roots = HashSet::new();
+    for &pid in root_pids {
+        if pid == 0 || !seen_roots.insert(pid) {
+            continue;
+        }
+        if pid == self_pid {
+            bail!("refusing to force-terminate window-control-host itself");
+        }
+        let exe = get_process_exe(pid);
+        if is_protected_force_close_exe(&exe) {
+            bail!(
+                "refusing to force-terminate protected Windows process '{exe}' (PID {pid}); use graceful Close instead"
+            );
+        }
+        roots.push(pid);
+    }
+
+    if roots.is_empty() {
+        return Ok(CloseResult {
+            closed_count: 0,
+            forced: true,
+            still_open: false,
+            message: format!("'{label}' is not running"),
+        });
+    }
+
+    let root_set: HashSet<u32> = roots.iter().copied().collect();
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    for &root in &roots {
+        for pid in collect_process_tree_pids(root) {
+            if pid == 0 || pid == self_pid || !seen.insert(pid) {
+                continue;
+            }
+            let exe = get_process_exe(pid);
+            if is_protected_force_close_exe(&exe) {
+                continue;
+            }
+            targets.push((root_set.contains(&pid), pid));
+        }
+    }
+    // Terminate descendants before root processes.
+    targets.sort_by_key(|(is_root, pid)| (u8::from(*is_root), *pid));
+
+    let host_elevated = is_current_process_elevated();
+    let mut terminated = 0u32;
+    let mut failed = 0u32;
+    let mut first_err: Option<anyhow::Error> = None;
+
+    for (_, pid) in targets {
+        match unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+            Ok(handle) => {
+                let res = unsafe { TerminateProcess(handle, 1) };
+                let _ = unsafe { CloseHandle(handle) };
+                match res {
+                    Ok(()) => terminated += 1,
+                    Err(err) => {
+                        failed += 1;
+                        if first_err.is_none() {
+                            first_err = Some(if is_access_denied(&err) && !host_elevated {
+                                uipi_close_error(label, pid, "force-close")
+                            } else {
+                                anyhow!("TerminateProcess failed for '{label}' (PID {pid}): {err}")
+                            });
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                if is_access_denied(&err) {
+                    failed += 1;
+                    if first_err.is_none() {
+                        first_err = Some(if !host_elevated {
+                            uipi_close_error(label, pid, "force-close")
+                        } else {
+                            anyhow!(
+                                "Access denied terminating '{label}' (PID {pid}); it may be a protected system process"
+                            )
+                        });
+                    }
+                }
+                // ERROR_INVALID_PARAMETER or similar typically means the process already exited.
+            }
+        }
+    }
+
+    if terminated == 0 {
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        return Ok(CloseResult {
+            closed_count: 0,
+            forced: true,
+            still_open: false,
+            message: format!("'{label}' already exited"),
+        });
+    }
+
+    let message = if failed > 0 {
+        format!(
+            "Force-closed {terminated} process(es) of '{label}', but {failed} could not be terminated: {}",
+            first_err.map(|e| e.to_string()).unwrap_or_default()
+        )
+    } else {
+        format!("Force-closed '{label}' ({terminated} process(es))")
+    };
+    Ok(CloseResult {
+        closed_count: terminated,
+        forced: true,
+        still_open: failed > 0,
+        message,
+    })
 }
 
 pub fn get_window_metadata(hwnd: HWND, include_icon: bool) -> Result<WindowMetadata> {
@@ -925,6 +1290,22 @@ mod tests {
             clamp_window_pos_to_bounds(200, 100, 2000, 1500, (7, 0, 7, 7), (0, 0, 1920, 1040)),
             (-7, 0, true)
         );
+    }
+
+    #[test]
+    fn protected_force_close_exe_matches_shell_and_system_processes() {
+        assert!(is_protected_force_close_exe(r"C:\Windows\explorer.exe"));
+        assert!(is_protected_force_close_exe(r"C:\Windows\System32\dwm.exe"));
+        assert!(is_protected_force_close_exe("EXPLORER.EXE"));
+        assert!(!is_protected_force_close_exe(r"C:\Windows\System32\Taskmgr.exe"));
+        assert!(!is_protected_force_close_exe(r"C:\Program Files\CrystalDiskInfo\DiskInfo64.exe"));
+    }
+
+    #[test]
+    fn process_elevation_helpers_match_current_process() {
+        let cur = is_current_process_elevated();
+        assert_eq!(is_process_elevated(std::process::id()), cur);
+        assert!(!is_process_elevated(0));
     }
 
     #[test]

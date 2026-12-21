@@ -1,7 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GIT_COMMIT: &str = env!("WC_GIT_COMMIT");
 pub const GIT_FULL_COMMIT: &str = env!("WC_GIT_FULL_COMMIT");
@@ -81,6 +81,8 @@ pub struct AppEntry {
     pub exe: String,
     pub running: bool,
     pub hwnd: Option<u64>,
+    #[serde(default)]
+    pub elevated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +94,8 @@ pub struct WindowEntry {
     pub width: u32,
     pub height: u32,
     pub minimized: bool,
+    #[serde(default)]
+    pub elevated: bool,
 }
 
 mod base64_bytes {
@@ -143,6 +147,15 @@ pub struct UpdateResult {
     pub restarting: bool,
     pub previous_commit: String,
     pub new_commit: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseResult {
+    pub closed_count: u32,
+    pub forced: bool,
+    #[serde(default)]
+    pub still_open: bool,
     pub message: String,
 }
 
@@ -264,6 +277,16 @@ pub enum ControlRequest {
         #[serde(default)]
         force: bool,
     },
+    CloseApp {
+        app_id: String,
+        #[serde(default)]
+        force: bool,
+    },
+    CloseWindow {
+        hwnd: u64,
+        #[serde(default)]
+        force: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,6 +299,8 @@ pub enum ControlEvent {
         host_version: Option<String>,
         #[serde(default)]
         host_commit: Option<String>,
+        #[serde(default)]
+        host_elevated: Option<bool>,
     },
     AuthError {
         message: String,
@@ -294,6 +319,9 @@ pub enum ControlEvent {
     },
     UpdateResult {
         result: UpdateResult,
+    },
+    CloseResult {
+        result: CloseResult,
     },
     Attached {
         metadata: WindowMetadata,
@@ -593,6 +621,7 @@ mod tests {
                 host_name: "HostA".into(),
                 host_version: None,
                 host_commit: None,
+                host_elevated: None,
             }
         );
 
@@ -602,6 +631,7 @@ mod tests {
                 host_name: "JornComputer".into(),
                 host_version: Some(APP_VERSION.into()),
                 host_commit: Some(GIT_COMMIT.into()),
+                host_elevated: Some(true),
             },
             ControlEvent::AppIcons {
                 apps: vec![AppIconEntry {
@@ -643,5 +673,55 @@ mod tests {
             let back: ControlEvent = serde_json::from_str(&s).expect("deserialize event");
             assert_eq!(back, ev);
         }
+    }
+
+    #[test]
+    fn milestone5_close_messages_roundtrip() {
+        let requests = [
+            ControlRequest::CloseApp {
+                app_id: "aurora".into(),
+                force: false,
+            },
+            ControlRequest::CloseApp {
+                app_id: "totalcmd".into(),
+                force: true,
+            },
+            ControlRequest::CloseWindow {
+                hwnd: 0x1234_5678,
+                force: false,
+            },
+            ControlRequest::CloseWindow {
+                hwnd: 0x1234_5678,
+                force: true,
+            },
+        ];
+        for req in requests {
+            let s = serde_json::to_string(&req).expect("serialize close request");
+            let back: ControlRequest = serde_json::from_str(&s).expect("deserialize close request");
+            assert_eq!(back, req);
+        }
+
+        let default_force: ControlRequest =
+            serde_json::from_str(r#"{"type":"close_app","app_id":"aurora"}"#)
+                .expect("default force false");
+        assert_eq!(
+            default_force,
+            ControlRequest::CloseApp {
+                app_id: "aurora".into(),
+                force: false,
+            }
+        );
+
+        let ev = ControlEvent::CloseResult {
+            result: CloseResult {
+                closed_count: 1,
+                forced: true,
+                still_open: false,
+                message: "Force-closed Task Manager".into(),
+            },
+        };
+        let s = serde_json::to_string(&ev).expect("serialize close result");
+        let back: ControlEvent = serde_json::from_str(&s).expect("deserialize close result");
+        assert_eq!(back, ev);
     }
 }

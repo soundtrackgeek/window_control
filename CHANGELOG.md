@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-21
+
+### Added
+
+- Added remote app and window closing across protocol, host, client CLI, and client tray (`ControlRequest::CloseApp` / `CloseWindow` and `ControlEvent::CloseResult` / `CloseResult` in `crates/protocol/src/messages.rs`).
+- Added host elevation detection (`is_current_process_elevated`, `is_process_elevated` via `TokenElevation` / `TokenIntegrityLevel`), `find_windows_for_exe`, `find_pids_for_exe`, graceful `close_window_checked` / `close_windows_gracefully`, and process-tree `force_terminate_pids` in `crates/host/src/window_mgr.rs`. Protected Windows shell/system executables (`explorer.exe`, `dwm.exe`, `csrss.exe`, `wininit.exe`, `winlogon.exe`, `lsass.exe`, `services.exe`, `smss.exe`, `system`) and the host process itself are refused by force-terminate.
+- Added `window-control close <target> [--hwnd] [--force]` CLI command (`crates/client/src/cli.rs`), `close_remote_app` / `close_remote_window` client helpers (`crates/client/src/connection.rs`), and a `Close Remote App` tray submenu with graceful close and nested `Force Close (Terminate)` items for running configured apps and open windows (`crates/client/src/tray.rs`).
+- Added `elevated` fields on `AppEntry`/`WindowEntry` and `host_elevated` on `ControlEvent::Welcome`, surfacing `[admin]` tags in `window-control windows`, `running*` in `window-control list`, and `admin`/`non-elevated` host status + `[admin]` window/app tags in the tray menu.
+- Added unit tests for `v5` close messages, protected executable checks, elevation helpers, and CLI `close` parsing, plus E2E loopback test `e2e_close_window_graceful_and_force` in `crates/host/tests/e2e_loopback.rs`.
+
+### Changed
+
+- Bumped workspace crate versions to `0.7.0` and wire `PROTOCOL_VERSION` from `4` to `5`.
+- Updated `ClosePopup` and `CloseSession { close_remote_window: true }` in `crates/host/src/session.rs` to use `close_window_checked` and log `warn!` on UIPI/Win32 failure instead of silently discarding errors.
+- Updated `describe_foreground_and_clip` in `crates/host/src/input.rs` to include `host_elevated` and foreground window `elevated` flags when `SetCursorPos` fails, making UIPI blocks against elevated foreground windows (such as Task Manager or CrystalDiskInfo) immediately identifiable in `host.log`.
+- Updated `README.md` with remote close usage, `install-autostart --elevated`, protocol `v5`, and UIPI troubleshooting guidance.
+
 ## [0.6.0] - 2026-12-19
 
 ### Added

@@ -1,7 +1,7 @@
 use crate::config::ClientConfig;
 use crate::connection::{
-    check_host_update, connect_and_auth, fetch_app_icons, fetch_apps, fetch_windows,
-    trigger_host_update,
+    check_host_update, close_remote_app, close_remote_window, connect_and_auth, fetch_app_icons,
+    fetch_apps, fetch_windows, trigger_host_update,
 };
 use crate::shortcuts::{
     TRAY_AUMID, default_shortcuts_dir, generate_app_shortcuts, set_process_app_user_model_id,
@@ -61,6 +61,14 @@ const ID_APP_BASE: u32 = 2000;
 const ID_APP_MAX: u32 = 2999;
 const ID_WIN_BASE: u32 = 3000;
 const ID_WIN_MAX: u32 = 3999;
+const ID_CLOSE_APP_BASE: u32 = 4000;
+const ID_CLOSE_APP_MAX: u32 = 4999;
+const ID_CLOSE_WIN_BASE: u32 = 5000;
+const ID_CLOSE_WIN_MAX: u32 = 5999;
+const ID_FORCE_CLOSE_APP_BASE: u32 = 6000;
+const ID_FORCE_CLOSE_APP_MAX: u32 = 6999;
+const ID_FORCE_CLOSE_WIN_BASE: u32 = 7000;
+const ID_FORCE_CLOSE_WIN_MAX: u32 = 7999;
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
@@ -82,6 +90,7 @@ struct TraySnapshot {
     host_name: Option<String>,
     host_version: Option<String>,
     host_commit: Option<String>,
+    host_elevated: Option<bool>,
     apps: Vec<AppEntry>,
     windows: Vec<WindowEntry>,
     client_update: Option<UpdateStatus>,
@@ -102,6 +111,8 @@ struct TraySharedState {
     rt_handle: tokio::runtime::Handle,
     menu_apps: Mutex<Vec<String>>,
     menu_windows: Mutex<Vec<u64>>,
+    menu_close_apps: Mutex<Vec<(String, String)>>,
+    menu_close_windows: Mutex<Vec<(u64, String)>>,
 }
 
 struct TrayMutexGuard {
@@ -203,6 +214,8 @@ pub fn run_tray(opts: ClientTrayOptions) -> Result<()> {
         rt_handle: rt.handle().clone(),
         menu_apps: Mutex::new(Vec::new()),
         menu_windows: Mutex::new(Vec::new()),
+        menu_close_apps: Mutex::new(Vec::new()),
+        menu_close_windows: Mutex::new(Vec::new()),
     });
 
     let raw_ptr = Arc::into_raw(Arc::clone(&shared));
@@ -456,7 +469,13 @@ fn show_client_menu(hwnd: HWND, state: &TraySharedState) {
                     break;
                 }
                 let short_title: String = w.title.chars().take(48).collect();
-                append_menu_item(hmenu, MF_STRING, id as usize, &short_title);
+                let admin_tag = if w.elevated { " [admin]" } else { "" };
+                append_menu_item(
+                    hmenu,
+                    MF_STRING,
+                    id as usize,
+                    &format!("{short_title}{admin_tag}"),
+                );
                 win_hwnds.push(w.hwnd);
             }
             let sub_label: Vec<u16> = "Open Windows\0".encode_utf16().collect();
@@ -466,6 +485,108 @@ fn show_client_menu(hwnd: HWND, state: &TraySharedState) {
                     MF_POPUP,
                     sub.0 as usize,
                     PCWSTR(sub_label.as_ptr()),
+                )
+            };
+        }
+    }
+
+    if let (Ok(mut close_apps), Ok(mut close_wins)) =
+        (state.menu_close_apps.lock(), state.menu_close_windows.lock())
+    {
+        close_apps.clear();
+        close_wins.clear();
+        let running_apps: Vec<&AppEntry> = apps.iter().filter(|a| a.running).take(32).collect();
+        if connected && (!running_apps.is_empty() || !windows.is_empty())
+            && let Ok(close_menu) = unsafe { CreatePopupMenu() }
+        {
+            for (idx, app) in running_apps.iter().enumerate() {
+                let id = ID_CLOSE_APP_BASE + idx as u32;
+                if id > ID_CLOSE_APP_MAX {
+                    break;
+                }
+                let admin_tag = if app.elevated { " [admin]" } else { "" };
+                append_menu_item(
+                    close_menu,
+                    MF_STRING,
+                    id as usize,
+                    &format!("Close {}{admin_tag}", app.name),
+                );
+                close_apps.push((app.id.clone(), app.name.clone()));
+            }
+            if !close_apps.is_empty() && !windows.is_empty() {
+                let _ = unsafe { AppendMenuW(close_menu, MF_SEPARATOR, 0, None) };
+            }
+            for (idx, w) in windows.iter().take(25).enumerate() {
+                let id = ID_CLOSE_WIN_BASE + idx as u32;
+                if id > ID_CLOSE_WIN_MAX {
+                    break;
+                }
+                let short_title: String = w.title.chars().take(48).collect();
+                let admin_tag = if w.elevated { " [admin]" } else { "" };
+                append_menu_item(
+                    close_menu,
+                    MF_STRING,
+                    id as usize,
+                    &format!("Close {short_title}{admin_tag}"),
+                );
+                close_wins.push((w.hwnd, short_title));
+            }
+            if let Ok(force_menu) = unsafe { CreatePopupMenu() } {
+                for (idx, (app_id, name)) in close_apps.iter().enumerate() {
+                    let id = ID_FORCE_CLOSE_APP_BASE + idx as u32;
+                    if id > ID_FORCE_CLOSE_APP_MAX {
+                        break;
+                    }
+                    let admin_tag = running_apps
+                        .iter()
+                        .find(|a| a.id == *app_id)
+                        .is_some_and(|a| a.elevated);
+                    let tag = if admin_tag { " [admin]" } else { "" };
+                    append_menu_item(
+                        force_menu,
+                        MF_STRING,
+                        id as usize,
+                        &format!("Force Close {name}{tag}"),
+                    );
+                }
+                if !close_apps.is_empty() && !close_wins.is_empty() {
+                    let _ = unsafe { AppendMenuW(force_menu, MF_SEPARATOR, 0, None) };
+                }
+                for (idx, (hwnd_val, title)) in close_wins.iter().enumerate() {
+                    let id = ID_FORCE_CLOSE_WIN_BASE + idx as u32;
+                    if id > ID_FORCE_CLOSE_WIN_MAX {
+                        break;
+                    }
+                    let admin_tag = windows
+                        .iter()
+                        .find(|w| w.hwnd == *hwnd_val)
+                        .is_some_and(|w| w.elevated);
+                    let tag = if admin_tag { " [admin]" } else { "" };
+                    append_menu_item(
+                        force_menu,
+                        MF_STRING,
+                        id as usize,
+                        &format!("Force Close {title}{tag}"),
+                    );
+                }
+                let _ = unsafe { AppendMenuW(close_menu, MF_SEPARATOR, 0, None) };
+                let force_label: Vec<u16> = "Force Close (Terminate)\0".encode_utf16().collect();
+                let _ = unsafe {
+                    AppendMenuW(
+                        close_menu,
+                        MF_POPUP,
+                        force_menu.0 as usize,
+                        PCWSTR(force_label.as_ptr()),
+                    )
+                };
+            }
+            let close_label: Vec<u16> = "Close Remote App\0".encode_utf16().collect();
+            let _ = unsafe {
+                AppendMenuW(
+                    hmenu,
+                    MF_POPUP,
+                    close_menu.0 as usize,
+                    PCWSTR(close_label.as_ptr()),
                 )
             };
         }
@@ -606,10 +727,77 @@ fn show_client_menu(hwnd: HWND, state: &TraySharedState) {
         return;
     }
 
-    let state_arc = unsafe {
-        Arc::increment_strong_count(state as *const TraySharedState);
-        Arc::from_raw(state as *const TraySharedState)
-    };
+    if (ID_CLOSE_APP_BASE..=ID_CLOSE_APP_MAX).contains(&chosen) {
+        let idx = (chosen - ID_CLOSE_APP_BASE) as usize;
+        if let Some((app_id, name)) = state
+            .menu_close_apps
+            .lock()
+            .ok()
+            .and_then(|v| v.get(idx).cloned())
+        {
+            let state_arc = clone_state_arc(state);
+            spawn_close_job(state_arc, CloseTarget::App { app_id, name }, false);
+        }
+        return;
+    }
+
+    if (ID_CLOSE_WIN_BASE..=ID_CLOSE_WIN_MAX).contains(&chosen) {
+        let idx = (chosen - ID_CLOSE_WIN_BASE) as usize;
+        if let Some((remote_hwnd, title)) = state
+            .menu_close_windows
+            .lock()
+            .ok()
+            .and_then(|v| v.get(idx).cloned())
+        {
+            let state_arc = clone_state_arc(state);
+            spawn_close_job(
+                state_arc,
+                CloseTarget::Window {
+                    hwnd: remote_hwnd,
+                    title,
+                },
+                false,
+            );
+        }
+        return;
+    }
+
+    if (ID_FORCE_CLOSE_APP_BASE..=ID_FORCE_CLOSE_APP_MAX).contains(&chosen) {
+        let idx = (chosen - ID_FORCE_CLOSE_APP_BASE) as usize;
+        if let Some((app_id, name)) = state
+            .menu_close_apps
+            .lock()
+            .ok()
+            .and_then(|v| v.get(idx).cloned())
+        {
+            let state_arc = clone_state_arc(state);
+            spawn_close_job(state_arc, CloseTarget::App { app_id, name }, true);
+        }
+        return;
+    }
+
+    if (ID_FORCE_CLOSE_WIN_BASE..=ID_FORCE_CLOSE_WIN_MAX).contains(&chosen) {
+        let idx = (chosen - ID_FORCE_CLOSE_WIN_BASE) as usize;
+        if let Some((remote_hwnd, title)) = state
+            .menu_close_windows
+            .lock()
+            .ok()
+            .and_then(|v| v.get(idx).cloned())
+        {
+            let state_arc = clone_state_arc(state);
+            spawn_close_job(
+                state_arc,
+                CloseTarget::Window {
+                    hwnd: remote_hwnd,
+                    title,
+                },
+                true,
+            );
+        }
+        return;
+    }
+
+    let state_arc = clone_state_arc(state);
 
     match chosen {
         ID_REFRESH => {
@@ -638,6 +826,61 @@ fn show_client_menu(hwnd: HWND, state: &TraySharedState) {
         }
         _ => {}
     }
+}
+
+enum CloseTarget {
+    App { app_id: String, name: String },
+    Window { hwnd: u64, title: String },
+}
+
+fn clone_state_arc(state: &TraySharedState) -> Arc<TraySharedState> {
+    unsafe {
+        Arc::increment_strong_count(state as *const TraySharedState);
+        Arc::from_raw(state as *const TraySharedState)
+    }
+}
+
+fn spawn_close_job(state: Arc<TraySharedState>, target: CloseTarget, force: bool) {
+    let handle = state.rt_handle.clone();
+    handle.spawn(async move {
+        let display_name = match &target {
+            CloseTarget::App { name, .. } => name.clone(),
+            CloseTarget::Window { title, .. } => title.clone(),
+        };
+        let outcome = async {
+            let (_cfg, host, token, fp) = load_effective_conn(&state.opts);
+            let mut conn = connect_and_auth(&host, &token, fp).await?;
+            match target {
+                CloseTarget::App { app_id, .. } => close_remote_app(&mut conn, &app_id, force).await,
+                CloseTarget::Window { hwnd, .. } => {
+                    close_remote_window(&mut conn, hwnd, force).await
+                }
+            }
+        }
+        .await;
+
+        match outcome {
+            Ok(res) => {
+                let title = if res.still_open {
+                    format!("{display_name} Still Open")
+                } else if force {
+                    format!("Force-Closed {display_name}")
+                } else {
+                    format!("Closed {display_name}")
+                };
+                post_balloon(&state, title, res.message, false);
+            }
+            Err(err) => {
+                post_balloon(
+                    &state,
+                    format!("Failed to Close {display_name}"),
+                    format!("{err:#}"),
+                    true,
+                );
+            }
+        }
+        state.refresh_notify.notify_waiters();
+    });
 }
 
 fn spawn_client_open(opts: &ClientTrayOptions, startup_exe: &Path, open_tail: &[String]) {
@@ -709,6 +952,7 @@ async fn refresh_host_snapshot(state: &TraySharedState) {
             conn.host_name,
             conn.host_version,
             conn.host_commit,
+            conn.host_elevated,
             apps,
             windows,
         ))
@@ -717,17 +961,23 @@ async fn refresh_host_snapshot(state: &TraySharedState) {
 
     let mut g = state.snapshot.lock().expect("tray snapshot mutex");
     match res {
-        Ok(Ok((host_name, host_ver, host_commit, apps, windows))) => {
+        Ok(Ok((host_name, host_ver, host_commit, host_elev, apps, windows))) => {
             let ver_str = match (&host_ver, &host_commit) {
                 (Some(v), Some(c)) => format!("v{v} ({c})"),
                 (Some(v), None) => format!("v{v}"),
                 _ => "connected".into(),
             };
+            let elev_tag = match host_elev {
+                Some(true) => ", admin",
+                Some(false) => ", non-elevated",
+                None => "",
+            };
             g.connected = true;
-            g.status_line = format!("Host: {host_name} ({ver_str})");
+            g.status_line = format!("Host: {host_name} ({ver_str}{elev_tag})");
             g.host_name = Some(host_name);
             g.host_version = host_ver;
             g.host_commit = host_commit;
+            g.host_elevated = host_elev;
             g.apps = apps;
             g.windows = windows;
         }

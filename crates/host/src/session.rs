@@ -8,9 +8,12 @@ use crate::input::{InputInjector, focus_window};
 use crate::popup_tracker::{PopupChange, PopupTracker};
 use crate::screensaver::{ScreensaverGuard, ScreensaverManager};
 use crate::window_mgr::{
-    attach_or_launch_app, close_window, collect_process_tree_pids, ensure_window_on_monitor,
-    extract_app_icon, find_window_for_exe, get_window_cloaked, get_window_metadata, hwnd_from_u64,
-    hwnd_to_u64, is_window_responsive, is_window_valid, list_windows, resize_client_area,
+    attach_or_launch_app, close_window_checked, close_windows_gracefully,
+    collect_process_tree_pids, ensure_window_on_monitor, extract_app_icon, find_pids_for_exe,
+    find_window_for_exe, find_windows_for_exe, force_terminate_pids, get_window_cloaked,
+    get_window_metadata, get_window_pid, get_window_title, hwnd_from_u64, hwnd_to_u64,
+    is_current_process_elevated, is_process_elevated, is_window_responsive, is_window_valid,
+    list_windows, resize_client_area,
 };
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -21,11 +24,11 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use window_control_protocol::{
-    APP_VERSION, AppEntry, AppIconEntry, AudioConfig, ControlEvent, ControlRequest, GIT_COMMIT,
-    HOST_UPDATE_TARGET, InputEvent, PROTOCOL_VERSION, PopupInfo, RoutedInput, STREAM_KIND_AUDIO,
-    STREAM_KIND_VIDEO, VIDEO_FLAG_KEYFRAME, VideoFrameHeader, apply_git_update, check_git_update,
-    detect_repo_dir, ensure_repo_dir, read_json_message, write_audio_frame, write_json_message,
-    write_popup_stream_header, write_stream_kind, write_video_frame,
+    APP_VERSION, AppEntry, AppIconEntry, AudioConfig, CloseResult, ControlEvent, ControlRequest,
+    GIT_COMMIT, HOST_UPDATE_TARGET, InputEvent, PROTOCOL_VERSION, PopupInfo, RoutedInput,
+    STREAM_KIND_AUDIO, STREAM_KIND_VIDEO, VIDEO_FLAG_KEYFRAME, VideoFrameHeader, apply_git_update,
+    check_git_update, detect_repo_dir, ensure_repo_dir, read_json_message, write_audio_frame,
+    write_json_message, write_popup_stream_header, write_stream_kind, write_video_frame,
 };
 use window_control_video::MfH264Encoder;
 
@@ -249,7 +252,8 @@ async fn handle_connection(
                 return Ok(());
             }
             let host_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "host".into());
-            info!(%client_name, "authenticated client");
+            let host_elevated = is_current_process_elevated();
+            info!(%client_name, host_elevated, "authenticated client");
             write_json_message(
                 &mut ctrl_send,
                 &ControlEvent::Welcome {
@@ -257,6 +261,7 @@ async fn handle_connection(
                     host_name,
                     host_version: Some(APP_VERSION.to_string()),
                     host_commit: Some(GIT_COMMIT.to_string()),
+                    host_elevated: Some(host_elevated),
                 },
             )
             .await?;
@@ -310,13 +315,18 @@ async fn handle_connection(
                     .apps
                     .iter()
                     .map(|(id, app)| {
-                        let hwnd = find_window_for_exe(&app.exe).map(hwnd_to_u64);
+                        let win = find_window_for_exe(&app.exe);
+                        let hwnd = win.map(hwnd_to_u64);
+                        let elevated = win
+                            .map(|h| is_process_elevated(get_window_pid(h)))
+                            .unwrap_or(false);
                         AppEntry {
                             id: id.clone(),
                             name: app.name.clone(),
                             exe: app.exe.clone(),
                             running: hwnd.is_some(),
                             hwnd,
+                            elevated,
                         }
                     })
                     .collect();
@@ -445,8 +455,12 @@ async fn handle_connection(
                         .ok()
                         .is_some_and(|m| m.contains_key(&hwnd))
                 {
-                    let _ = tokio::task::spawn_blocking(move || close_window(hwnd_from_u64(hwnd)))
-                        .await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(err) = close_window_checked(hwnd_from_u64(hwnd)) {
+                            warn!(hwnd = format_args!("0x{hwnd:x}"), ?err, "failed to close popup window");
+                        }
+                    })
+                    .await;
                 }
             }
             ControlRequest::ResizePopup {
@@ -493,12 +507,116 @@ async fn handle_connection(
                     stream.shutdown();
                     if close_remote_window {
                         let _ = tokio::task::spawn_blocking(move || {
-                            close_window(hwnd_from_u64(hwnd_raw))
+                            if let Err(err) = close_window_checked(hwnd_from_u64(hwnd_raw)) {
+                                warn!(hwnd = format_args!("0x{hwnd_raw:x}"), ?err, "failed to close remote window on session exit");
+                            }
                         })
                         .await;
                     }
                 }
                 break;
+            }
+            ControlRequest::CloseApp { app_id, force } => {
+                let Some(app_cfg) = config.apps.get(&app_id).cloned() else {
+                    warn!(%app_id, "client requested close for unknown app id");
+                    let _ = event_tx.send(ControlEvent::Error {
+                        message: format!("unknown app id '{app_id}'"),
+                    });
+                    continue;
+                };
+                if force
+                    && let Some(stream) = &active
+                    && find_windows_for_exe(&app_cfg.exe)
+                        .into_iter()
+                        .any(|h| hwnd_to_u64(h) == stream.hwnd_raw)
+                    && let Some(prev) = active.take()
+                {
+                    prev.shutdown();
+                }
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let hwnds = find_windows_for_exe(&app_cfg.exe);
+                    if force {
+                        let mut pids: Vec<u32> = hwnds.into_iter().map(get_window_pid).collect();
+                        pids.extend(find_pids_for_exe(&app_cfg.exe));
+                        force_terminate_pids(&pids, &app_cfg.name)
+                    } else if hwnds.is_empty() {
+                        Ok(CloseResult {
+                            closed_count: 0,
+                            forced: false,
+                            still_open: false,
+                            message: format!("'{}' is not running", app_cfg.name),
+                        })
+                    } else {
+                        close_windows_gracefully(&hwnds, &app_cfg.name, Duration::from_secs(2))
+                    }
+                })
+                .await;
+                match outcome {
+                    Ok(Ok(result)) => {
+                        info!(%app_id, force, closed = result.closed_count, still_open = result.still_open, msg = %result.message, "close app completed");
+                        let _ = event_tx.send(ControlEvent::CloseResult { result });
+                    }
+                    Ok(Err(err)) => {
+                        warn!(%app_id, force, ?err, "close app failed");
+                        let _ = event_tx.send(ControlEvent::Error {
+                            message: format!("{err:#}"),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(ControlEvent::Error {
+                            message: format!("close app task panicked: {err}"),
+                        });
+                    }
+                }
+            }
+            ControlRequest::CloseWindow { hwnd, force } => {
+                if force
+                    && active.as_ref().is_some_and(|s| s.hwnd_raw == hwnd)
+                    && let Some(prev) = active.take()
+                {
+                    prev.shutdown();
+                }
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let h = hwnd_from_u64(hwnd);
+                    if !is_window_valid(h) {
+                        return Ok(CloseResult {
+                            closed_count: 0,
+                            forced: force,
+                            still_open: false,
+                            message: format!("window 0x{hwnd:x} is not open"),
+                        });
+                    }
+                    let title = get_window_title(h);
+                    let label = if title.trim().is_empty() {
+                        format!("0x{hwnd:x}")
+                    } else {
+                        title
+                    };
+                    if force {
+                        let pid = get_window_pid(h);
+                        force_terminate_pids(&[pid], &label)
+                    } else {
+                        close_windows_gracefully(&[h], &label, Duration::from_secs(2))
+                    }
+                })
+                .await;
+                match outcome {
+                    Ok(Ok(result)) => {
+                        info!(hwnd = format_args!("0x{hwnd:x}"), force, closed = result.closed_count, still_open = result.still_open, msg = %result.message, "close window completed");
+                        let _ = event_tx.send(ControlEvent::CloseResult { result });
+                    }
+                    Ok(Err(err)) => {
+                        warn!(hwnd = format_args!("0x{hwnd:x}"), force, ?err, "close window failed");
+                        let _ = event_tx.send(ControlEvent::Error {
+                            message: format!("{err:#}"),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(ControlEvent::Error {
+                            message: format!("close window task panicked: {err}"),
+                        });
+                    }
+                }
             }
             ControlRequest::GetAppIcons => {
                 let apps_snapshot: Vec<(String, String, String)> = config

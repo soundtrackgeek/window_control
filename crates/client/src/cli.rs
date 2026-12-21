@@ -1,7 +1,8 @@
 use crate::config::{ClientConfig, default_client_config_path};
 use crate::connection::{
-    ViewerEvent, attach_and_start_session, check_host_update, connect_and_auth, fetch_app_icons,
-    fetch_apps, fetch_windows, trigger_host_update,
+    ViewerEvent, attach_and_start_session, check_host_update, close_remote_app,
+    close_remote_window, connect_and_auth, fetch_app_icons, fetch_apps, fetch_windows,
+    trigger_host_update,
 };
 use crate::shortcuts::{
     app_user_model_id, default_shortcuts_dir, generate_app_shortcuts,
@@ -145,6 +146,17 @@ enum Commands {
     List,
     /// List currently open windows on the host.
     Windows,
+    /// Close a running configured app (or specific window with --hwnd) on the host.
+    Close {
+        target: String,
+        #[arg(long, help = "Treat target as a hex/decimal HWND instead of an app id")]
+        hwnd: bool,
+        #[arg(
+            long,
+            help = "Force-terminate the process tree if graceful WM_CLOSE is not enough"
+        )]
+        force: bool,
+    },
     /// Save connection details to client.toml and verify/pin the host TLS certificate.
     Pair {
         #[arg(long)]
@@ -349,7 +361,15 @@ fn run_command(cli: Cli, headless: bool) -> Result<()> {
             let apps = rt.block_on(fetch_apps(&mut conn))?;
             println!("{:<16} {:<10} {:<24} EXE", "ID", "STATUS", "NAME");
             for app in apps {
-                let status = if app.running { "running" } else { "stopped" };
+                let status = if app.running {
+                    if app.elevated {
+                        "running*"
+                    } else {
+                        "running"
+                    }
+                } else {
+                    "stopped"
+                };
                 println!("{:<16} {:<10} {:<24} {}", app.id, status, app.name, app.exe);
             }
             Ok(())
@@ -361,7 +381,10 @@ fn run_command(cli: Cli, headless: bool) -> Result<()> {
             let windows = rt.block_on(fetch_windows(&mut conn))?;
             println!("{:<12} {:<8} {:<11} {:<36} EXE", "HWND", "PID", "SIZE", "TITLE");
             for w in windows {
-                let title: String = w.title.chars().take(34).collect();
+                let suffix = if w.elevated { " [admin]" } else { "" };
+                let max_title = 34usize.saturating_sub(suffix.len());
+                let raw_title: String = w.title.chars().take(max_title).collect();
+                let title = format!("{raw_title}{suffix}");
                 let size = if w.minimized {
                     "minimized".to_string()
                 } else {
@@ -371,6 +394,26 @@ fn run_command(cli: Cli, headless: bool) -> Result<()> {
                     "0x{:<10x} {:<8} {:<11} {:<36} {}",
                     w.hwnd, w.pid, size, title, w.exe
                 );
+            }
+            Ok(())
+        }
+        Commands::Close {
+            target,
+            hwnd,
+            force,
+        } => {
+            let (host, token, fp) = resolve_connection_settings(&cli, &cfg_path)?;
+            let mut conn = rt.block_on(connect_and_auth(&host, &token, fp))?;
+            maybe_save_tofu(&cfg_path, &conn.observed_fingerprint, &cli);
+            let res = if *hwnd {
+                let parsed = parse_hwnd(target)?;
+                rt.block_on(close_remote_window(&mut conn, parsed, *force))?
+            } else {
+                rt.block_on(close_remote_app(&mut conn, target, *force))?
+            };
+            println!("{}", res.message);
+            if res.still_open {
+                anyhow::bail!("target remained open");
             }
             Ok(())
         }
@@ -717,6 +760,29 @@ mod tests {
                 remote_host: true,
                 ..
             }
+        ));
+
+        let close_app = Cli::try_parse_from(["window-control", "close", "aurora"])
+            .expect("parse close app");
+        assert!(matches!(
+            close_app.command,
+            Commands::Close {
+                ref target,
+                hwnd: false,
+                force: false,
+            } if target == "aurora"
+        ));
+
+        let close_win =
+            Cli::try_parse_from(["window-control", "close", "0x1a2b", "--hwnd", "--force"])
+                .expect("parse close window force");
+        assert!(matches!(
+            close_win.command,
+            Commands::Close {
+                ref target,
+                hwnd: true,
+                force: true,
+            } if target == "0x1a2b"
         ));
     }
 }

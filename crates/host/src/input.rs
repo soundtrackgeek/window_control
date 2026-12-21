@@ -1,6 +1,7 @@
 use crate::window_mgr::{
     get_client_rect_screen, get_process_exe, get_window_pid, get_window_rect_screen,
-    get_window_title, hwnd_from_u64, is_window_valid,
+    get_window_title, hwnd_from_u64, is_current_process_elevated, is_process_elevated,
+    is_window_valid,
 };
 use std::collections::HashSet;
 use std::thread;
@@ -312,13 +313,18 @@ impl InputInjector {
 
 fn describe_foreground_and_clip() -> String {
     let fg = unsafe { GetForegroundWindow() };
+    let host_elev = is_current_process_elevated();
     let fg_desc = if fg.0.is_null() {
         "none".to_string()
     } else {
         let pid = get_window_pid(fg);
         let title = get_window_title(fg);
         let exe = get_process_exe(pid);
-        format!("hwnd=0x{:x} pid={pid} title='{title}' exe='{exe}'", fg.0 as usize)
+        let fg_elev = is_process_elevated(pid);
+        format!(
+            "hwnd=0x{:x} pid={pid} elevated={fg_elev} title='{title}' exe='{exe}'",
+            fg.0 as usize
+        )
     };
     let mut clip = RECT::default();
     let clip_desc = if unsafe { GetClipCursor(&mut clip) }.is_ok() {
@@ -326,7 +332,7 @@ fn describe_foreground_and_clip() -> String {
     } else {
         "<unavailable>".to_string()
     };
-    format!("fg=[{fg_desc}] clip={clip_desc}")
+    format!("host_elevated={host_elev} fg=[{fg_desc}] clip={clip_desc}")
 }
 
 fn take_rate_limited_warn(last: &mut Option<Instant>, suppressed: &mut u64) -> Option<u64> {

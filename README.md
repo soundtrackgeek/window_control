@@ -6,9 +6,10 @@ Instead of pulling over your entire desktop with RDP or locking your active cons
 
 ---
 
-## Features (v0.6.0)
+## Features (v0.7.0)
 
-- **System Tray Launcher (`window-control tray` / `window-controlw.exe`):** Persistent Windows notification-area launcher on `Keiya` with zero console window, live configured-app status (`●` running / `○` stopped), `Open Windows` submenu, Start Menu shortcut creation, and integrated Git updates for both Client and Host. Host also supports a companion tray icon via `window-control-hostw.exe serve` (or `--tray`).
+- **System Tray Launcher (`window-control tray` / `window-controlw.exe`):** Persistent Windows notification-area launcher on `Keiya` with zero console window, live configured-app status (`●` running / `○` stopped), host elevation status (`admin` / `non-elevated`), `Open Windows` submenu, **`Close Remote App` submenu** (graceful `WM_CLOSE` + nested `Force Close (Terminate)` for running configured apps and open windows, including `[admin]` badges for elevated windows), Start Menu shortcut creation, and integrated Git updates for both Client and Host. Host also supports a companion tray icon via `window-control-hostw.exe serve` (or `--tray`).
+- **Remote App & Elevated Window Closing (`window-control close`):** Gracefully sends `WM_CLOSE` (`close <app-id | hwnd> [--hwnd]`) or force-terminates the target process tree (`--force`) on the host from the client CLI or tray menu—refusing to force-kill critical Windows/shell processes (`explorer.exe`, `dwm.exe`, `csrss.exe`, etc.) or the host itself. When the host runs elevated (`install-autostart --elevated`), it can also close, focus, and click past elevated windows (such as Task Manager or CrystalDiskInfo); if non-elevated, UIPI denials return an explicit actionable error pointing to `install-autostart --elevated`.
 - **Taskbar `.lnk` Shortcuts & Per-App Grouping (`window-control create-shortcuts`):** Extracts app icons on the host even for stopped apps (`GetAppIcons`), writes 32-bit BGRA `.ico` files into `%APPDATA%\window-control\icons\`, and generates `.lnk` shortcuts (`IShellLinkW` + `IPropertyStore` `PKEY_AppUserModel_ID`) targeting `window-controlw.exe`. Setting `WindowControl.App.<app_id>` via `SetCurrentProcessExplicitAppUserModelID` before window creation lets Windows pin and group Album Fixer, Aurora, Aurora NG, Flipside, Forever, GoodSync, Music Library, and Total Commander as separate taskbar icons.
 - **Interactive Logon Auto-Start (`install-autostart` / `uninstall-autostart` / `autostart-status`):** Configures Task Scheduler `LogonTrigger` (`InteractiveToken` in Session 1, no idle or execution timeout, auto-restart on failure) running `window-control-hostw.exe serve` (`\WindowControlHost`) on `JornComputer` and `window-controlw.exe tray` (`\WindowControlTray`) on `Keiya`, logging to `%APPDATA%\window-control\host.log` and `client.log`.
 - **Git Self-Updating & Safe Live Binary Restart (`update`):** Checks `git fetch` / commit delta against `origin/master`, pulls fast-forward commits (`--ff-only`), rebuilds release binaries with `cargo build --release`, swaps running/locked `.exe` binaries safely via `.old` rename + rollback (cleaned up on startup), and cleanly shuts down and restarts host/tray (`--host` / `--all` supported directly from `Keiya` — Host updates before Client).
@@ -75,6 +76,7 @@ Other host commands:
 .\target\release\window-control-host.exe list-windows
 .\target\release\window-control-host.exe print-pairing
 .\target\release\window-control-host.exe install-autostart   # logon Session-1 task (\WindowControlHost)
+.\target\release\window-control-host.exe install-autostart --elevated   # run as HighestAvailable (needed for elevated apps)
 .\target\release\window-control-host.exe autostart-status
 .\target\release\window-control-host.exe uninstall-autostart
 .\target\release\window-control-host.exe update --check      # check origin/master for new commits
@@ -113,6 +115,15 @@ List configured apps or currently open windows on the host:
 ```powershell
 window-control.exe list
 window-control.exe windows
+```
+
+Close a running configured app or open window on the host (graceful `WM_CLOSE`, or `--force` to terminate the process tree):
+
+```powershell
+window-control.exe close album-fixer
+window-control.exe close album-fixer --force
+window-control.exe close 0x1a0b2c --hwnd
+window-control.exe close 0x1a0b2c --hwnd --force
 ```
 
 Open a configured app (attaches if running, or launches if stopped):
@@ -244,7 +255,7 @@ git_repo_url = "https://github.com/soundtrackgeek/window_control.git"
 git_branch = "master"
 ```
 
-All `audio_*`, `mute_host_during_stream`, `clipboard_sync`, `cursor_sync`, `popup_mirroring`, `repo_dir`, `git_*`, and `auto_check_updates` fields default cleanly when loading existing `0.1.x`–`0.3.x` config files (`#[serde(default)]`). Wire protocol `v4` (`PROTOCOL_VERSION = 4`) expects matching `0.4.x`–`0.6.x` host and client binaries.
+All `audio_*`, `mute_host_during_stream`, `clipboard_sync`, `cursor_sync`, `popup_mirroring`, `repo_dir`, `git_*`, and `auto_check_updates` fields default cleanly when loading existing `0.1.x`–`0.3.x` config files (`#[serde(default)]`). Wire protocol `v5` (`PROTOCOL_VERSION = 5`) expects matching `0.7.x` host and client binaries.
 
 ---
 
@@ -253,7 +264,7 @@ All `audio_*`, `mute_host_during_stream`, `clipboard_sync`, `cursor_sync`, `popu
 - **Tailscale MTU (`WSAEMSGSIZE` / error 10040):** QUIC sets `initial_mtu(1200)` with MTU discovery disabled so UDP datagrams remain below Tailscale's 1280-byte TUN MTU.
 - **Firewall:** Ensure Windows Firewall allows inbound UDP port `7842` on Private and Tailscale networks on the host PC (`JornComputer`).
 - **RDP sessions:** If the host PC is currently viewed through Remote Desktop (`mstsc.exe`), do **not** minimize the RDP window while sending input — Windows suspends RDP session GUI input when the RDP client window is minimized. Either keep the RDP window unminimized or disconnect RDP and let the host remain on its console/virtual display.
-- **Blank viewer / `SetCursorPos failed ... HRESULT(0x00000000)`:** This occurs when Windows' active input desktop is not the unlocked desktop (for example, Lock Screen, a UAC prompt, an active screensaver, or a minimized RDP window). Keep the host unlocked with no minimized RDP window; `v0.2.2` also dismisses `Screen-saver` desktop windows on connect and automatically falls back from `Windows.Graphics.Capture` to `PrintWindow` after 1.5 seconds if WGC delivers zero frames.
+- **Blank viewer / `SetCursorPos failed ... HRESULT(0x00000000)`:** This occurs either when Windows' active input desktop is not the unlocked desktop (Lock Screen, UAC prompt, active screensaver, or minimized RDP window) **or** when an **elevated (`High` integrity) window** such as Task Manager (`Taskmgr.exe`) or CrystalDiskInfo (`DiskInfo64.exe`) holds foreground focus while `window-control-hostw.exe` runs non-elevated (`Medium` integrity). Under Windows UIPI, `SetCursorPos` fails with `HRESULT(0x00000000)`, `SetForegroundWindow` cannot pull focus away from the elevated window, and `SendInput` returns `> 0` while events are silently dropped. Host warnings now log `host_elevated` and foreground `elevated` status to make this immediately visible. Close/unfocus the elevated window, or reinstall `\WindowControlHost` from an elevated PowerShell with `window-control-host.exe install-autostart --elevated` and restart it (note: apps cold-launched directly by an elevated host inherit elevation).
 - **Per-app audio:** Per-process audio loopback requires Windows 10 build 19041 (20H1) or Windows 11 and works with shared-mode audio apps (such as Aurora, Aurora NG, and Music Library). If loopback initialization fails, the host logs a warning and falls back to video-only streaming. Host speaker mute tracks and restores only endpoints it muted (on detach or `Ctrl+C`), or pass `--keep-host-audio` to disable muting.
 - **Input diagnostics:** Run the host with debug logging to inspect accepted input streams and mouse/keyboard events:
 
