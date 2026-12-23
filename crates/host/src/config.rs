@@ -180,6 +180,16 @@ pub fn default_apps() -> BTreeMap<String, ConfiguredApp> {
             capture_mode: CaptureMode::Client,
         },
     );
+    apps.insert(
+        "waves".into(),
+        ConfiguredApp {
+            name: "Waves".into(),
+            exe: r"C:\Users\jtill\AppData\Local\Programs\Waves\Waves.exe".into(),
+            args: Vec::new(),
+            working_dir: None,
+            capture_mode: CaptureMode::Client,
+        },
+    );
     apps
 }
 
@@ -263,6 +273,7 @@ mod tests {
         assert!(cfg.apps.contains_key("goodsync"));
         assert!(cfg.apps.contains_key("music-library"));
         assert!(cfg.apps.contains_key("totalcmd"));
+        assert!(cfg.apps.contains_key("waves"));
 
         let (reloaded, created_again) = HostConfig::load_or_create(&path).expect("reload config");
         assert!(!created_again);

@@ -248,6 +248,7 @@ async fn e2e_quic_wgc_h264_loopback() {
             assert!(apps.iter().any(|a| a.id == "forever"));
             assert!(apps.iter().any(|a| a.id == "goodsync"));
             assert!(apps.iter().any(|a| a.id == "totalcmd"));
+            assert!(apps.iter().any(|a| a.id == "waves"));
         }
         other => panic!("expected AppIcons, got {other:?}"),
     }

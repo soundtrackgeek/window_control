@@ -6,11 +6,11 @@ Instead of pulling over your entire desktop with RDP or locking your active cons
 
 ---
 
-## Features (v0.7.0)
+## Features (v0.8.0)
 
 - **System Tray Launcher (`window-control tray` / `window-controlw.exe`):** Persistent Windows notification-area launcher on `Keiya` with zero console window, live configured-app status (`●` running / `○` stopped), host elevation status (`admin` / `non-elevated`), `Open Windows` submenu, **`Close Remote App` submenu** (graceful `WM_CLOSE` + nested `Force Close (Terminate)` for running configured apps and open windows, including `[admin]` badges for elevated windows), Start Menu shortcut creation, and integrated Git updates for both Client and Host. Host also supports a companion tray icon via `window-control-hostw.exe serve` (or `--tray`).
 - **Remote App & Elevated Window Closing (`window-control close`):** Gracefully sends `WM_CLOSE` (`close <app-id | hwnd> [--hwnd]`) or force-terminates the target process tree (`--force`) on the host from the client CLI or tray menu—refusing to force-kill critical Windows/shell processes (`explorer.exe`, `dwm.exe`, `csrss.exe`, etc.) or the host itself. When the host runs elevated (`install-autostart --elevated`), it can also close, focus, and click past elevated windows (such as Task Manager or CrystalDiskInfo); if non-elevated, UIPI denials return an explicit actionable error pointing to `install-autostart --elevated`.
-- **Taskbar `.lnk` Shortcuts & Per-App Grouping (`window-control create-shortcuts`):** Extracts app icons on the host even for stopped apps (`GetAppIcons`), writes 32-bit BGRA `.ico` files into `%APPDATA%\window-control\icons\`, and generates `.lnk` shortcuts (`IShellLinkW` + `IPropertyStore` `PKEY_AppUserModel_ID`) targeting `window-controlw.exe`. Setting `WindowControl.App.<app_id>` via `SetCurrentProcessExplicitAppUserModelID` before window creation lets Windows pin and group Album Fixer, Aurora, Aurora NG, Flipside, Forever, GoodSync, Music Library, and Total Commander as separate taskbar icons.
+- **Taskbar `.lnk` Shortcuts & Per-App Grouping (`window-control create-shortcuts`):** Extracts app icons on the host even for stopped apps (`GetAppIcons`), writes 32-bit BGRA `.ico` files into `%APPDATA%\window-control\icons\`, and generates `.lnk` shortcuts (`IShellLinkW` + `IPropertyStore` `PKEY_AppUserModel_ID`) targeting `window-controlw.exe`. Setting `WindowControl.App.<app_id>` via `SetCurrentProcessExplicitAppUserModelID` before window creation lets Windows pin and group Album Fixer, Aurora, Aurora NG, Flipside, Forever, GoodSync, Music Library, Total Commander, and Waves as separate taskbar icons.
 - **Interactive Logon Auto-Start (`install-autostart` / `uninstall-autostart` / `autostart-status`):** Configures Task Scheduler `LogonTrigger` (`InteractiveToken` in Session 1, no idle or execution timeout, auto-restart on failure) running `window-control-hostw.exe serve` (`\WindowControlHost`) on `JornComputer` and `window-controlw.exe tray` (`\WindowControlTray`) on `Keiya`, logging to `%APPDATA%\window-control\host.log` and `client.log`.
 - **Git Self-Updating & Safe Live Binary Restart (`update`):** Checks `git fetch` / commit delta against `origin/master`, pulls fast-forward commits (`--ff-only`), rebuilds release binaries with `cargo build --release`, swaps running/locked `.exe` binaries safely via `.old` rename + rollback (cleaned up on startup), and cleanly shuts down and restarts host/tray (`--host` / `--all` supported directly from `Keiya` — Host updates before Client).
 - **QUIC Transport & Pinned TLS:** Built on `quinn` + `rustls` (TLS 1.3). First run generates a self-signed host certificate and 32-char auth token; clients verify the host's SHA-256 certificate fingerprint (with optional Trust-On-First-Use pairing).
@@ -137,6 +137,7 @@ window-control.exe open forever
 window-control.exe open goodsync
 window-control.exe open music-library
 window-control.exe open totalcmd
+window-control.exe open waves
 ```
 
 Or attach directly to any open window by HWND:
@@ -230,6 +231,12 @@ name = "Total Commander"
 exe = "C:\\Program Files\\totalcmd\\TOTALCMD64.EXE"
 args = []
 capture_mode = "client"
+
+[apps.waves]
+name = "Waves"
+exe = "C:\\Users\\jtill\\AppData\\Local\\Programs\\Waves\\Waves.exe"
+args = []
+capture_mode = "client"
 ```
 
 - `capture_mode = "client"` (default): crops out the remote Windows titlebar/borders so the local window frame hosts the app content seamlessly.
@@ -255,7 +262,7 @@ git_repo_url = "https://github.com/soundtrackgeek/window_control.git"
 git_branch = "master"
 ```
 
-All `audio_*`, `mute_host_during_stream`, `clipboard_sync`, `cursor_sync`, `popup_mirroring`, `repo_dir`, `git_*`, and `auto_check_updates` fields default cleanly when loading existing `0.1.x`–`0.3.x` config files (`#[serde(default)]`). Wire protocol `v5` (`PROTOCOL_VERSION = 5`) expects matching `0.7.x` host and client binaries.
+All `audio_*`, `mute_host_during_stream`, `clipboard_sync`, `cursor_sync`, `popup_mirroring`, `repo_dir`, `git_*`, and `auto_check_updates` fields default cleanly when loading existing `0.1.x`–`0.3.x` config files (`#[serde(default)]`). Wire protocol `v5` (`PROTOCOL_VERSION = 5`) expects matching `0.7.x`–`0.8.x` host and client binaries.
 
 ---
 
