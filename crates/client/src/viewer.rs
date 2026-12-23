@@ -1,6 +1,7 @@
 use crate::connection::{
     ActiveViewerSession, ClientCommand, ViewerEvent, get_or_create_frame_slot,
 };
+use crate::streaming_badge::attach_streaming_badge;
 use anyhow::{Context, Result};
 use softbuffer::{Context as SoftContext, Surface};
 use std::collections::HashMap;
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use window_control_protocol::{
     CursorShape, InputEvent, MouseButton, PopupInfo, RoutedInput, WindowMetadata,
+    default_app_icon,
 };
 use window_control_video::{DecodedFrame, blit_scaled_xrgb};
 use winit::application::ApplicationHandler;
@@ -139,9 +141,15 @@ impl ViewerApp {
         format!("{remote_title} [{}]", self.session.host_name)
     }
 
+    /// Icon of the remote window, or the Window Control icon when the host sent none (or a bad one).
     fn make_icon(meta: &WindowMetadata) -> Option<Icon> {
-        let icon = meta.icon.as_ref()?;
-        Icon::from_rgba(icon.rgba.clone(), icon.width, icon.height).ok()
+        meta.icon
+            .clone()
+            .and_then(|icon| Icon::from_rgba(icon.rgba, icon.width, icon.height).ok())
+            .or_else(|| {
+                let icon = default_app_icon();
+                Icon::from_rgba(icon.rgba, icon.width, icon.height).ok()
+            })
     }
 
     fn send_cmd(&self, cmd: ClientCommand) {
@@ -306,9 +314,14 @@ impl ApplicationHandler<ViewerEvent> for ViewerApp {
         let mut attrs = WindowAttributes::default()
             .with_title(title)
             .with_inner_size(PhysicalSize::new(target_w, target_h))
-            .with_resizable(true);
+            .with_resizable(true)
+            // Shown below, once the streaming badge is listening for its taskbar button.
+            .with_visible(false);
         if let Some(icon) = Self::make_icon(&self.session.metadata) {
-            attrs = attrs.with_window_icon(Some(icon));
+            // winit maps these to ICON_SMALL (title bar) and ICON_BIG (taskbar / Alt+Tab) separately.
+            attrs = attrs
+                .with_window_icon(Some(icon.clone()))
+                .with_taskbar_icon(Some(icon));
         }
 
         let remote_hwnd = self.session.metadata.hwnd;
@@ -328,6 +341,13 @@ impl ApplicationHandler<ViewerEvent> for ViewerApp {
                 return;
             }
         };
+
+        if let Some(hwnd) = native_hwnd(&mw.window)
+            && let Err(err) = attach_streaming_badge(hwnd, &self.session.host_name)
+        {
+            warn!(?err, "failed to attach streaming taskbar badge");
+        }
+        mw.window.set_visible(true);
 
         self.apply_cursor(&mw.window);
         let id = mw.window.id();

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-23
+
+### Added
+
+- Added a blue broadcast badge on the taskbar button of every streamed window (`crates/client/src/streaming_badge.rs`, via `ITaskbarList3::SetOverlayIcon`) so streamed apps can be told apart from local ones. It works for configured apps and windows opened by HWND, and is reapplied if Explorer restarts.
+
+### Fixed
+
+- Fixed missing taskbar icon for windows opened outside the configured app list (tray `Open Windows` or `open <hwnd> --hwnd`, e.g. Notepad++). The viewer only set the small title-bar icon; `crates/client/src/viewer.rs` now also sets the large taskbar / Alt+Tab icon, falling back to the Window Control icon when the host cannot extract one.
+- Gave each window opened by HWND its own `AppUserModelID` (`WindowControl.Window.<hwnd>`) so unrelated apps no longer collapse into a single taskbar group.
+
 ## [0.8.0] - 2026-12-23
 
 ### Added

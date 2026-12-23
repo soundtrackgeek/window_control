@@ -40,8 +40,9 @@ pub fn app_user_model_id(app_id: &str) -> String {
     }
 }
 
-pub fn window_user_model_id() -> &'static str {
-    "WindowControl.Window"
+/// Per-window ID so unrelated ad-hoc windows get their own taskbar button instead of one shared group.
+pub fn window_user_model_id(remote_hwnd: u64) -> String {
+    format!("WindowControl.Window.{remote_hwnd:x}")
 }
 
 pub fn set_process_app_user_model_id(aumid: &str) {
@@ -408,6 +409,12 @@ mod tests {
         let _ = unsafe { DestroyIcon(HICON(handle.0)) };
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_user_model_ids_are_distinct_per_window() {
+        assert_eq!(window_user_model_id(0xf0b30), "WindowControl.Window.f0b30");
+        assert_ne!(window_user_model_id(0xf0b30), window_user_model_id(0x1a2b));
     }
 
     #[test]

@@ -19,7 +19,7 @@ use tracing::{info, warn};
 use window_control_protocol::{
     AppEntry, CLIENT_UPDATE_TARGET, DEFAULT_GIT_BRANCH, UpdateStatus, WindowEntry,
     apply_git_update, check_git_update, default_app_icon, detect_repo_dir, ensure_repo_dir,
-    hidden_command, resolve_gui_sibling_exe, spawn_restarted_exe, version_display,
+    WindowIcon, hidden_command, resolve_gui_sibling_exe, spawn_restarted_exe, version_display,
 };
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -1286,7 +1286,11 @@ fn delete_tray_icon(hwnd: HWND) {
 }
 
 fn create_default_tray_hicon() -> Result<HICON> {
-    let icon = default_app_icon();
+    rgba_to_hicon(&default_app_icon())
+}
+
+/// Creates an owned `HICON` (free with `DestroyIcon`) from 32-bit RGBA pixels.
+pub(crate) fn rgba_to_hicon(icon: &WindowIcon) -> Result<HICON> {
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -1302,7 +1306,7 @@ fn create_default_tray_hicon() -> Result<HICON> {
 
     let mut bits_ptr: *mut c_void = std::ptr::null_mut();
     let hbm_color = unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) }
-        .context("CreateDIBSection for tray icon")?;
+        .context("CreateDIBSection for icon")?;
     if !bits_ptr.is_null() {
         let len = (icon.width as usize) * (icon.height as usize) * 4;
         let dst = unsafe { std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), len) };
@@ -1317,7 +1321,7 @@ fn create_default_tray_hicon() -> Result<HICON> {
     let hbm_mask = unsafe { CreateBitmap(icon.width as i32, icon.height as i32, 1, 1, None) };
     if hbm_mask.0.is_null() {
         let _ = unsafe { DeleteObject(HGDIOBJ(hbm_color.0)) };
-        bail!("CreateBitmap for tray mask returned null");
+        bail!("CreateBitmap for icon mask returned null");
     }
 
     let info = ICONINFO {

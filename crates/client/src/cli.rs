@@ -579,7 +579,7 @@ fn run_command(cli: Cli, headless: bool) -> Result<()> {
             no_popups,
         } => {
             let aumid = if *hwnd {
-                window_user_model_id().to_string()
+                window_user_model_id(parse_hwnd(target)?)
             } else {
                 app_user_model_id(target)
             };
