@@ -11,7 +11,7 @@ use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_NOSOCKET, MFS
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4};
 
-pub use color::{bgra_to_nv12, blit_scaled_xrgb, even_dim, nv12_to_xrgb_u32};
+pub use color::{bgra_to_nv12, blit_fitted_xrgb, even_dim, fit_rect, nv12_to_xrgb_u32};
 pub use decoder::{DecodedFrame, MfH264Decoder};
 pub use encoder::{EncodedFrame, MfH264Encoder};
 

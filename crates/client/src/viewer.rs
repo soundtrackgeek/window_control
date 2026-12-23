@@ -13,7 +13,7 @@ use window_control_protocol::{
     CursorShape, InputEvent, MouseButton, PopupInfo, RoutedInput, WindowMetadata,
     default_app_icon,
 };
-use window_control_video::{DecodedFrame, blit_scaled_xrgb};
+use window_control_video::{DecodedFrame, blit_fitted_xrgb, fit_rect};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent};
@@ -22,6 +22,9 @@ use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, Icon, Window, WindowAttributes, WindowId, WindowLevel};
+
+/// Shown before the first frame and around frames whose aspect ratio differs from the window.
+const BACKGROUND_XRGB: u32 = 0x0011_141A;
 
 pub fn run_viewer(
     event_loop: EventLoop<ViewerEvent>,
@@ -49,14 +52,18 @@ struct MirroredWindow {
 }
 
 impl MirroredWindow {
-    fn update_cursor_norm(&mut self, pos: PhysicalPosition<f64>) -> (f32, f32) {
+    /// Part of the local client area covered by the remote picture: `(x, y, width, height)`.
+    fn content_rect(&self) -> (u32, u32, u32, u32) {
         let size = self.window.inner_size();
-        let w = size.width.max(1) as f64;
-        let h = size.height.max(1) as f64;
-        let nx = (pos.x / w).clamp(0.0, 1.0) as f32;
-        let ny = (pos.y / h).clamp(0.0, 1.0) as f32;
-        self.cursor_norm = (nx, ny);
-        (nx, ny)
+        match &self.last_frame {
+            Some(frame) => fit_rect(frame.width, frame.height, size.width, size.height),
+            None => (0, 0, size.width, size.height),
+        }
+    }
+
+    fn update_cursor_norm(&mut self, pos: PhysicalPosition<f64>) -> (f32, f32) {
+        self.cursor_norm = normalize_cursor((pos.x, pos.y), self.content_rect());
+        self.cursor_norm
     }
 
     fn routed_hwnd(&self) -> Option<u64> {
@@ -98,16 +105,17 @@ impl MirroredWindow {
         };
 
         if let Some(frame) = &self.last_frame {
-            blit_scaled_xrgb(
+            blit_fitted_xrgb(
                 &frame.xrgb,
                 frame.width,
                 frame.height,
                 &mut buffer,
                 size.width,
                 size.height,
+                BACKGROUND_XRGB,
             );
         } else {
-            buffer.fill(0x0011_141A);
+            buffer.fill(BACKGROUND_XRGB);
         }
 
         if let Err(err) = buffer.present() {
@@ -210,7 +218,7 @@ impl ViewerApp {
             .or_else(|_| primary.window.outer_position())
             .map(|p| (p.x, p.y))
             .unwrap_or((100, 100));
-        let local_inner = primary.window.inner_size();
+        let (content_x, content_y, content_w, content_h) = primary.content_rect();
         let mon_bounds = primary
             .window
             .current_monitor()
@@ -223,8 +231,11 @@ impl ViewerApp {
 
         compute_popup_geometry(
             popup,
-            base_origin,
-            (local_inner.width, local_inner.height),
+            (
+                base_origin.0 + content_x as i32,
+                base_origin.1 + content_y as i32,
+            ),
+            (content_w, content_h),
             primary.last_remote_size,
             mon_bounds,
         )
@@ -378,11 +389,33 @@ impl ApplicationHandler<ViewerEvent> for ViewerApp {
                 client_height,
             } => {
                 let formatted = self.format_title(&title);
+                let mut refit = None;
                 if let Some(pid) = self.primary_id
                     && let Some(mw) = self.windows.get_mut(&pid)
                 {
                     mw.last_remote_size = (client_width, client_height);
                     mw.window.set_title(&formatted);
+                    let local = mw.window.inner_size();
+                    if mw.pending_resize.is_none()
+                        && remote_outgrew_viewer(
+                            (client_width, client_height),
+                            (local.width, local.height),
+                        )
+                    {
+                        refit = Some((local.width, local.height));
+                    }
+                }
+                // The host only reports size changes, so an app that refuses to shrink is asked
+                // once per change rather than in a loop.
+                if let Some((width, height)) = refit {
+                    info!(
+                        client_width,
+                        client_height,
+                        width,
+                        height,
+                        "remote window outgrew the viewer; fitting it again"
+                    );
+                    self.send_cmd(ClientCommand::Resize { width, height });
                 }
             }
             ViewerEvent::PopupOpened { popup } => {
@@ -652,6 +685,20 @@ fn apply_cursor_to_window(win: &Window, shape: CursorShape) {
     }
 }
 
+/// Maps a local cursor position to 0..=1 coordinates within the displayed remote picture.
+fn normalize_cursor(pos: (f64, f64), content: (u32, u32, u32, u32)) -> (f32, f32) {
+    let (x, y, w, h) = content;
+    let nx = (pos.0 - f64::from(x)) / f64::from(w.max(1));
+    let ny = (pos.1 - f64::from(y)) / f64::from(h.max(1));
+    (nx.clamp(0.0, 1.0) as f32, ny.clamp(0.0, 1.0) as f32)
+}
+
+/// Whether the remote window became larger than the viewer, e.g. because it was maximized on a
+/// bigger host monitor. A minimized (or tiny) viewer never triggers this.
+fn remote_outgrew_viewer(remote: (u32, u32), local: (u32, u32)) -> bool {
+    local.0 >= 64 && local.1 >= 64 && (remote.0 > local.0 || remote.1 > local.1)
+}
+
 fn compute_popup_geometry(
     popup: &PopupInfo,
     primary_origin: (i32, i32),
@@ -695,6 +742,25 @@ fn compute_popup_geometry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_cursor_accounts_for_letterbox_bars() {
+        let content = (0, 243, 1920, 522);
+        assert_eq!(normalize_cursor((960.0, 504.0), content), (0.5, 0.5));
+        assert_eq!(normalize_cursor((0.0, 243.0), content), (0.0, 0.0));
+        // Positions on the bars clamp to the nearest edge.
+        assert_eq!(normalize_cursor((1920.0, 1000.0), content), (1.0, 1.0));
+        assert_eq!(normalize_cursor((0.0, 10.0), content), (0.0, 0.0));
+    }
+
+    #[test]
+    fn remote_outgrew_viewer_only_when_larger_than_visible_viewer() {
+        assert!(remote_outgrew_viewer((5120, 1392), (1920, 1009)));
+        assert!(remote_outgrew_viewer((1920, 1392), (1920, 1009)));
+        assert!(!remote_outgrew_viewer((1920, 1009), (1920, 1009)));
+        assert!(!remote_outgrew_viewer((800, 600), (1920, 1009)));
+        assert!(!remote_outgrew_viewer((5120, 1392), (0, 0)));
+    }
 
     #[test]
     fn compute_popup_geometry_scales_undecorated_dropdowns_and_clamps_to_monitor() {

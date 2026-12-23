@@ -132,14 +132,35 @@ pub fn nv12_to_xrgb_u32(
     }
 }
 
-/// Copies `src` into `dst`, scaling with nearest-neighbor if dimensions differ.
-pub fn blit_scaled_xrgb(
+/// Largest centered `(x, y, width, height)` inside `dst` that keeps the aspect ratio of `src`.
+/// Differences of up to 2 px (rounding) fill `dst` completely instead of leaving hairline bars.
+pub fn fit_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (u32, u32, u32, u32) {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return (0, 0, dst_w, dst_h);
+    }
+    let (sw, sh) = (u64::from(src_w), u64::from(src_h));
+    let (dw, dh) = (u64::from(dst_w), u64::from(dst_h));
+    let (w, h) = if sw * dh > sh * dw {
+        (dst_w, ((sh * dw + sw / 2) / sw).max(1) as u32)
+    } else {
+        (((sw * dh + sh / 2) / sh).max(1) as u32, dst_h)
+    };
+    if dst_w - w <= 2 && dst_h - h <= 2 {
+        return (0, 0, dst_w, dst_h);
+    }
+    ((dst_w - w) / 2, (dst_h - h) / 2, w, h)
+}
+
+/// Copies `src` into `dst`, scaling with nearest-neighbor if dimensions differ. The aspect ratio
+/// is kept (see [`fit_rect`]); any area left over is filled with `background`.
+pub fn blit_fitted_xrgb(
     src: &[u32],
     src_w: u32,
     src_h: u32,
     dst: &mut [u32],
     dst_w: u32,
     dst_h: u32,
+    background: u32,
 ) {
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return;
@@ -150,12 +171,17 @@ pub fn blit_scaled_xrgb(
     }
     let sw = src_w as usize;
     let sh = src_h as usize;
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
+    let pitch = dst_w as usize;
+    let (x, y, w, h) = fit_rect(src_w, src_h, dst_w, dst_h);
+    if (w, h) != (dst_w, dst_h) {
+        dst.fill(background);
+    }
+    let (x, y, dw, dh) = (x as usize, y as usize, w as usize, h as usize);
     for dy in 0..dh {
         let sy = dy * sh / dh;
         let src_row = &src[sy * sw..(sy + 1) * sw];
-        let dst_row = &mut dst[dy * dw..(dy + 1) * dw];
+        let row_start = (y + dy) * pitch + x;
+        let dst_row = &mut dst[row_start..row_start + dw];
         for (dx, out_px) in dst_row.iter_mut().enumerate() {
             let sx = dx * sw / dw;
             *out_px = src_row[sx];
@@ -176,6 +202,27 @@ mod tests {
             px[3] = 255;
         }
         out
+    }
+
+    #[test]
+    fn fit_rect_keeps_aspect_ratio() {
+        // Maximized 5120x1392 ultrawide window in a maximized 1920x1009 viewer.
+        assert_eq!(fit_rect(5120, 1392, 1920, 1009), (0, 243, 1920, 522));
+        assert_eq!(fit_rect(1000, 2000, 1920, 1000), (710, 0, 500, 1000));
+        assert_eq!(fit_rect(3840, 2160, 1920, 1080), (0, 0, 1920, 1080));
+        // Rounding differences do not produce bars.
+        assert_eq!(fit_rect(1920, 1009, 1280, 672), (0, 0, 1280, 672));
+        assert_eq!(fit_rect(0, 0, 640, 480), (0, 0, 640, 480));
+    }
+
+    #[test]
+    fn blit_fitted_letterboxes_and_overwrites_stale_pixels() {
+        let mut dst = vec![9u32; 4 * 8];
+        blit_fitted_xrgb(&[1, 2], 2, 1, &mut dst, 4, 8, 7);
+        for (i, row) in dst.chunks_exact(4).enumerate() {
+            let expected = if (3..5).contains(&i) { [1, 1, 2, 2] } else { [7; 4] };
+            assert_eq!(row, expected, "row {i}");
+        }
     }
 
     #[test]

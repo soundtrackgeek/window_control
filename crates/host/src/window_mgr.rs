@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use window_control_protocol::{CloseResult, WindowEntry, WindowIcon, WindowMetadata};
 use windows::Win32::Foundation::{
     CloseHandle, E_ACCESSDENIED, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassLongPtrW, GetClassNameW, GetClientRect, GetIconInfo, GetWindow, GetWindowLongW,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HICON,
     ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsHungAppWindow, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE, SWP_ASYNCWINDOWPOS,
+    IsWindowVisible, IsZoomed, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos,
     ShowWindowAsync, WM_CLOSE, WM_GETICON, WM_NULL, WS_EX_TOOLWINDOW,
 };
@@ -505,6 +505,26 @@ pub fn ensure_restored(hwnd: HWND) {
     }
 }
 
+/// Un-maximizes `hwnd` and waits briefly for it to take effect. `SetWindowPos` alone leaves a
+/// maximized window flagged as maximized, with frame metrics that do not match its normal state.
+fn ensure_not_maximized(hwnd: HWND) {
+    if !unsafe { IsZoomed(hwnd) }.as_bool() {
+        return;
+    }
+    let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE) };
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while unsafe { IsZoomed(hwnd) }.as_bool() {
+        if Instant::now() >= deadline {
+            warn!(
+                hwnd = format_args!("0x{:x}", hwnd_to_u64(hwnd)),
+                "window stayed maximized; resizing it anyway"
+            );
+            return;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
 pub fn attach_or_launch_app(app: &ConfiguredApp) -> Result<HWND> {
     if let Some(hwnd) = find_window_for_exe(&app.exe) {
         debug!(app = %app.name, hwnd = hwnd_to_u64(hwnd), "attaching to already running window");
@@ -751,6 +771,7 @@ pub fn resize_client_area(hwnd: HWND, target_w: u32, target_h: u32) -> Result<()
         bail!("cannot resize closed window");
     }
     ensure_restored(hwnd);
+    ensure_not_maximized(hwnd);
     let clamped_w = target_w.max(64) as i32;
     let clamped_h = target_h.max(64) as i32;
 

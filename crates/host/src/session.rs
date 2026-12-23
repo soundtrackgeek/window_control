@@ -442,7 +442,17 @@ async fn handle_connection(
                 if let Some(stream) = &active {
                     let hwnd_raw = stream.hwnd_raw;
                     let _ = tokio::task::spawn_blocking(move || {
-                        resize_client_area(hwnd_from_u64(hwnd_raw), width, height)
+                        if let Err(err) =
+                            resize_client_area(hwnd_from_u64(hwnd_raw), width, height)
+                        {
+                            warn!(
+                                hwnd = format_args!("0x{hwnd_raw:x}"),
+                                width,
+                                height,
+                                ?err,
+                                "failed to resize remote window"
+                            );
+                        }
                     })
                     .await;
                 }

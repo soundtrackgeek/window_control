@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-12-23
+
+### Fixed
+
+- Fixed streamed windows looking squashed when they are maximized on a host monitor larger than the client's (e.g. 5120x1440 streamed to 1920x1080):
+  - The viewer (`crates/client/src/viewer.rs`) now fits the remote window to its own size again whenever the remote window outgrows it, such as when it is maximized during a stream.
+  - `resize_client_area` in `crates/host/src/window_mgr.rs` now un-maximizes the window first, so it gets the exact requested size.
+  - Frames with a different aspect ratio than the viewer are letterboxed instead of stretched (`blit_fitted_xrgb` / `fit_rect` in `crates/video/src/color.rs`), with mouse and popup positions mapped to match.
+- The host now logs a warning when resizing the remote window fails.
+
 ## [0.9.0] - 2026-12-23
 
 ### Added

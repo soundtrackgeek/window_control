@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use window_control_host::config::HostConfig;
 use window_control_host::session::run_server;
-use window_control_host::window_mgr::enable_per_monitor_dpi_awareness;
+use window_control_host::window_mgr::{
+    enable_per_monitor_dpi_awareness, get_client_rect_screen, hwnd_from_u64, resize_client_area,
+};
 use window_control_protocol::{
     APP_VERSION, AudioCodec, AudioConfig, ControlEvent, ControlRequest, GIT_COMMIT, InputEvent,
     MouseButton, PROTOCOL_VERSION, RoutedInput, STREAM_KIND_AUDIO, STREAM_KIND_VIDEO,
@@ -20,8 +22,9 @@ use windows::Win32::Graphics::Gdi::{
     InvalidateRect, PAINTSTRUCT, UpdateWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, MSG,
-    PostQuitMessage, RegisterClassW, SW_SHOW, SetTimer, ShowWindow, TranslateMessage,
+    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsZoomed, KillTimer,
+    MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SW_SHOWMAXIMIZED, SetTimer, ShowWindow,
+    ShowWindowAsync, TranslateMessage,
     WINDOW_EX_STYLE, WM_DESTROY, WM_PAINT, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
@@ -428,6 +431,36 @@ async fn e2e_quic_wgc_h264_loopback() {
     conn.close(0u32.into(), b"e2e done");
     server_task.abort();
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn resize_client_area_unmaximizes_window_to_exact_size() {
+    enable_per_monitor_dpi_awareness();
+    let (hwnd_u64, _guard) = spawn_child_test_window();
+    let hwnd = hwnd_from_u64(hwnd_u64);
+    let wait_for = |what: &str, cond: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}; client rect: {:?}",
+                get_client_rect_screen(hwnd)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let zoomed = || unsafe { IsZoomed(hwnd) }.as_bool();
+
+    // Twice, because a streamed window can be maximized again at any time.
+    for _ in 0..2 {
+        let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWMAXIMIZED) };
+        wait_for("window to maximize", &zoomed);
+        resize_client_area(hwnd, 700, 500).expect("resize maximized window");
+        wait_for("exact 700x500 client area", &|| {
+            !zoomed()
+                && get_client_rect_screen(hwnd).is_some_and(|(_, _, w, h)| (w, h) == (700, 500))
+        });
+    }
 }
 
 #[tokio::test]
