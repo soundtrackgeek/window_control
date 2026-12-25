@@ -6,7 +6,7 @@ Instead of pulling over your entire desktop with RDP or locking your active cons
 
 ---
 
-## Features (v0.9.0)
+## Features (v0.9.2)
 
 - **Streaming Badge:** Every streamed window shows a small blue broadcast badge on its taskbar button, so remote apps are easy to tell apart from local ones. If it is missing, turn on **Show badges on taskbar apps** in Windows taskbar settings.
 - **System Tray Launcher (`window-control tray` / `window-controlw.exe`):** Persistent Windows notification-area launcher on `Keiya` with zero console window, live configured-app status (`●` running / `○` stopped), host elevation status (`admin` / `non-elevated`), `Open Windows` submenu, **`Close Remote App` submenu** (graceful `WM_CLOSE` + nested `Force Close (Terminate)` for running configured apps and open windows, including `[admin]` badges for elevated windows), Start Menu shortcut creation, and integrated Git updates for both Client and Host. Host also supports a companion tray icon via `window-control-hostw.exe serve` (or `--tray`).
@@ -289,6 +289,8 @@ All `audio_*`, `mute_host_during_stream`, `clipboard_sync`, `cursor_sync`, `popu
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+`cargo test` also checks that the version in the "Features" heading above and the latest `CHANGELOG.md` entry match `Cargo.toml`.
 
 ---
 
