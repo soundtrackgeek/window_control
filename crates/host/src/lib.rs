@@ -1,3 +1,4 @@
+pub mod app_identity;
 pub mod audio_capture;
 pub mod audio_mute;
 pub mod capture;

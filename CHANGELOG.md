@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-25
+
+### Added
+
+- The tray's window menus and the `windows` / `list-windows` commands now show the app name before the window title, e.g. `Microsoft Edge: News`. Installed Edge/Chrome apps show as `Microsoft Edge app: Reddit`. Needs an updated host; with an older host only the title is shown.
+
+### Fixed
+
+- Fixed streaming one Edge window also opening its installed apps (Reddit, Google Chat) and other Edge windows. They all share one process, so the popup tracker treated them as popups. Main windows that were already open next to the streamed one, and other installed web apps, are now left out along with their menus and dialogs. This also applies to other apps with several main windows in one process, such as File Explorer. Dialogs, menus and windows opened during the stream are still mirrored.
+- Clicks and key presses in a streamed window no longer go to another main window of the same process (e.g. a Reddit app in front of the streamed Edge window) when that one has focus on the host.
+- A configured browser app no longer attaches to, reports as running because of, or gracefully closes web apps installed through that browser.
+
 ## [0.9.3] - 2026-12-25
 
 ### Fixed

@@ -1,7 +1,8 @@
+use crate::app_identity::is_other_web_app;
 use crate::window_mgr::{
-    collect_process_tree_pids, get_client_rect_screen, get_window_class_name, get_window_cloaked,
-    get_window_pid, get_window_rect_screen, get_window_title, hwnd_from_u64, hwnd_to_u64,
-    is_window_owned_by_root, is_window_responsive,
+    collect_process_tree_pids, get_client_rect_screen, get_root_owner, get_window_class_name, get_window_cloaked,
+    get_window_pid, get_window_rect_screen, get_window_title, has_caption, hwnd_from_u64, hwnd_to_u64,
+    is_sibling_main_window, is_window_owned_by_root, is_window_responsive, is_window_valid,
 };
 use anyhow::{Context, Result};
 use std::cell::{Cell, RefCell};
@@ -232,8 +233,9 @@ fn run_popup_tracker_loop(
     let timer_id = unsafe { SetTimer(None, 0, 150, None) };
     let _ = tid_tx.send(tid);
 
+    let mut siblings = find_existing_siblings(&local_pids, primary_hwnd);
     let mut tracked: HashMap<u64, PopupInfo> = HashMap::new();
-    reconcile_popups(&local_pids, primary_hwnd, &mut tracked, &tx);
+    reconcile_popups(&local_pids, &mut siblings, primary_hwnd, &mut tracked, &tx);
 
     let mut msg = MSG::default();
     let mut timer_ticks: u32 = 0;
@@ -263,7 +265,7 @@ fn run_popup_tracker_loop(
             }
         }
         if (dirty.swap(false, Ordering::AcqRel) || msg.message == WM_TIMER)
-            && !reconcile_popups(&local_pids, primary_hwnd, &mut tracked, &tx)
+            && !reconcile_popups(&local_pids, &mut siblings, primary_hwnd, &mut tracked, &tx)
         {
             break;
         }
@@ -283,8 +285,43 @@ fn run_popup_tracker_loop(
     debug!(target_pid, "WinEvent popup tracker thread exited");
 }
 
+struct EnumSiblingsState<'a> {
+    tracked_pids: &'a HashSet<u32>,
+    primary_hwnd: u64,
+    found: HashSet<u64>,
+}
+
+unsafe extern "system" fn enum_siblings_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = unsafe { &mut *(lparam.0 as *mut EnumSiblingsState<'_>) };
+    let hwnd_raw = hwnd_to_u64(hwnd);
+    if state.tracked_pids.contains(&get_window_pid(hwnd))
+        && is_sibling_main_window(hwnd, hwnd_from_u64(state.primary_hwnd))
+    {
+        state.found.insert(hwnd_raw);
+    }
+    BOOL(1)
+}
+
+/// Finds main windows already open next to the primary one in the same process tree, such as
+/// other browser or File Explorer windows. Minimized ones count, since they may be restored later.
+fn find_existing_siblings(tracked_pids: &HashSet<u32>, primary_hwnd: u64) -> HashSet<u64> {
+    let mut scan = EnumSiblingsState {
+        tracked_pids,
+        primary_hwnd,
+        found: HashSet::new(),
+    };
+    let _ = unsafe {
+        EnumWindows(
+            Some(enum_siblings_cb),
+            LPARAM(&mut scan as *mut EnumSiblingsState<'_> as isize),
+        )
+    };
+    scan.found
+}
+
 struct EnumPopupsState<'a> {
     tracked_pids: &'a HashSet<u32>,
+    siblings: &'a mut HashSet<u64>,
     primary_hwnd: u64,
     primary_cx: i32,
     primary_cy: i32,
@@ -324,6 +361,19 @@ unsafe extern "system" fn enum_popups_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     else {
         return BOOL(1);
     };
+
+    // Skip separate main windows along with their own menus and dialogs.
+    let main_window = get_root_owner(hwnd);
+    if main_window != primary && has_caption(main_window) {
+        let main_raw = hwnd_to_u64(main_window);
+        if state.siblings.contains(&main_raw) {
+            return BOOL(1);
+        }
+        if is_other_web_app(main_window, primary) {
+            state.siblings.insert(main_raw);
+            return BOOL(1);
+        }
+    }
 
     if decorated && unsafe { GetWindow(hwnd, GW_OWNER) }.is_err() && (ex_style & WS_EX_APPWINDOW.0) != 0 {
         skip_taskbar = false;
@@ -367,6 +417,7 @@ unsafe extern "system" fn enum_popups_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
 fn reconcile_popups(
     tracked_pids: &HashSet<u32>,
+    siblings: &mut HashSet<u64>,
     primary_hwnd: u64,
     tracked: &mut HashMap<u64, PopupInfo>,
     tx: &mpsc::UnboundedSender<PopupChange>,
@@ -376,8 +427,12 @@ fn reconcile_popups(
         .or_else(|| get_window_rect_screen(primary))
         .unwrap_or((0, 0, 0, 0));
 
+    // Windows can reuse the handle of a closed window for a new one.
+    siblings.retain(|&hwnd| is_window_valid(hwnd_from_u64(hwnd)));
+
     let mut scan = EnumPopupsState {
         tracked_pids,
+        siblings,
         primary_hwnd,
         primary_cx,
         primary_cy,

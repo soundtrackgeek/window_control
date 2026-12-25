@@ -91,11 +91,36 @@ pub struct WindowEntry {
     pub pid: u32,
     pub title: String,
     pub exe: String,
+    /// Empty when unknown, or when sent by a host older than v0.10.0.
+    #[serde(default)]
+    pub app_name: String,
     pub width: u32,
     pub height: u32,
     pub minimized: bool,
     #[serde(default)]
     pub elevated: bool,
+}
+
+impl WindowEntry {
+    /// Label in the form `App: window title`, without repeating an app name the title ends with.
+    pub fn label(&self) -> String {
+        // Edge puts a zero-width space inside "Microsoft Edge" in its titles.
+        let title = self.title.replace('\u{200b}', "");
+        let title = title.trim();
+        let app = self.app_name.trim();
+        if app.is_empty() || title == app {
+            return title.to_owned();
+        }
+        let window_name = title
+            .strip_suffix(app)
+            .and_then(|rest| {
+                [" - ", " \u{2013} ", " \u{2014} "]
+                    .iter()
+                    .find_map(|separator| rest.strip_suffix(separator))
+            })
+            .unwrap_or(title);
+        format!("{app}: {window_name}")
+    }
 }
 
 mod base64_bytes {
@@ -723,5 +748,40 @@ mod tests {
         let s = serde_json::to_string(&ev).expect("serialize close result");
         let back: ControlEvent = serde_json::from_str(&s).expect("deserialize close result");
         assert_eq!(back, ev);
+    }
+
+    #[test]
+    fn window_label_puts_app_name_first() {
+        let label = |app_name: &str, title: &str| {
+            WindowEntry {
+                hwnd: 1,
+                pid: 1,
+                title: title.into(),
+                exe: String::new(),
+                app_name: app_name.into(),
+                width: 100,
+                height: 100,
+                minimized: false,
+                elevated: false,
+            }
+            .label()
+        };
+        assert_eq!(
+            label("Microsoft Edge", "News - Microsoft\u{200b} Edge"),
+            "Microsoft Edge: News"
+        );
+        assert_eq!(label("Microsoft Edge app", "Reddit"), "Microsoft Edge app: Reddit");
+        assert_eq!(label("Notepad++", "*new 294 - Notepad++"), "Notepad++: *new 294");
+        assert_eq!(label("Aurora", "Aurora"), "Aurora");
+        assert_eq!(label("", "Calculator"), "Calculator");
+    }
+
+    #[test]
+    fn window_entry_from_older_host_has_no_app_name() {
+        let entry: WindowEntry = serde_json::from_str(
+            r#"{"hwnd":1,"pid":2,"title":"T","exe":"a.exe","width":3,"height":4,"minimized":false}"#,
+        )
+        .expect("deserialize entry without app_name");
+        assert_eq!(entry.label(), "T");
     }
 }

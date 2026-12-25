@@ -1,6 +1,7 @@
 use crate::window_mgr::{
-    get_client_rect_screen, get_process_exe, get_window_pid, get_window_rect_screen,
+    get_client_rect_screen, get_process_exe, get_root_owner, get_window_pid, get_window_rect_screen,
     get_window_title, hwnd_from_u64, is_current_process_elevated, is_process_elevated,
+    is_sibling_main_window,
     is_window_valid,
 };
 use std::collections::HashSet;
@@ -364,6 +365,7 @@ pub fn focus_window(hwnd: HWND) -> bool {
 
 /// Like [`focus_window`], but avoids stealing foreground focus away from an already-focused
 /// window in the same application process tree (such as an open WebView2 `<select>` dropdown).
+/// Separate main windows of that process, such as another browser window, do not count.
 pub fn focus_window_with_app_pids(hwnd: HWND, app_pids: Option<&HashSet<u32>>) -> bool {
     if !is_window_valid(hwnd) {
         return false;
@@ -378,6 +380,7 @@ pub fn focus_window_with_app_pids(hwnd: HWND, app_pids: Option<&HashSet<u32>>) -
     if !fg.0.is_null()
         && let Some(pids) = app_pids
         && pids.contains(&get_window_pid(fg))
+        && !is_sibling_main_window(get_root_owner(fg), hwnd)
     {
         return false;
     }

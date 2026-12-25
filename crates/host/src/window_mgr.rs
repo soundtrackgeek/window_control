@@ -1,3 +1,4 @@
+use crate::app_identity::{app_display_name, is_web_app_window, launches_web_app};
 use crate::config::{CaptureMode, ConfiguredApp};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -33,13 +34,14 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, EnumWindows, GA_ROOT, GCLP_HICON, GCLP_HICONSM, GW_OWNER, GWL_EXSTYLE, GetAncestor,
+    DestroyIcon, EnumWindows, GA_ROOT, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM, GW_OWNER, GWL_EXSTYLE,
+    GWL_STYLE, GetAncestor,
     GetClassLongPtrW, GetClassNameW, GetClientRect, GetIconInfo, GetWindow, GetWindowLongW,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HICON,
     ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsHungAppWindow, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos,
-    ShowWindowAsync, WM_CLOSE, WM_GETICON, WM_NULL, WS_EX_TOOLWINDOW,
+    ShowWindowAsync, WM_CLOSE, WM_GETICON, WM_NULL, WS_CAPTION, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, Error as WinError, HRESULT, PWSTR};
 
@@ -146,6 +148,27 @@ pub fn is_window_owned_by_root(hwnd: HWND, root_hwnd: HWND) -> bool {
         cur = owner;
     }
     false
+}
+
+/// Returns the main window that `hwnd` belongs to, or `hwnd` itself if no window owns it.
+pub fn get_root_owner(hwnd: HWND) -> HWND {
+    let root = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
+    if root.0.is_null() { hwnd } else { root }
+}
+
+pub fn has_caption(hwnd: HWND) -> bool {
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    (style & WS_CAPTION.0) == WS_CAPTION.0
+}
+
+/// Returns `true` if `hwnd` looks like a separate main window next to `primary`, such as a second
+/// browser or File Explorer window: titled, unowned and of the same class. Dialogs, tool windows,
+/// menus and dropdowns differ in at least one of these.
+pub fn is_sibling_main_window(hwnd: HWND, primary: HWND) -> bool {
+    hwnd != primary
+        && has_caption(hwnd)
+        && get_root_owner(hwnd) == hwnd
+        && get_window_class_name(hwnd) == get_window_class_name(primary)
 }
 
 pub fn get_window_cloaked(hwnd: HWND) -> u32 {
@@ -396,6 +419,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
             pid,
             title,
             exe,
+            app_name: String::new(),
             width,
             height,
             minimized,
@@ -415,10 +439,42 @@ pub fn list_windows() -> Vec<WindowEntry> {
             LPARAM(&mut state as *mut EnumWindowsState as isize),
         )
     };
-    state.entries.into_iter().map(|(_, entry)| entry).collect()
+    let mut names: HashMap<String, String> = HashMap::new();
+    state
+        .entries
+        .into_iter()
+        .map(|(hwnd, mut entry)| {
+            entry.app_name = names
+                .entry(entry.exe.clone())
+                .or_insert_with(|| app_display_name(&entry.exe))
+                .clone();
+            if is_web_app_window(hwnd, &entry.exe) {
+                entry.app_name.push_str(" app");
+            }
+            entry
+        })
+        .collect()
 }
 
-pub fn find_window_for_exe(exe_path: &str) -> Option<HWND> {
+/// Finds the best window for a configured app. A browser entry does not match the web apps
+/// installed through it, unless its own arguments launch a web app.
+pub fn find_window_for_app(app: &ConfiguredApp) -> Option<HWND> {
+    best_window(app_windows(app))
+}
+
+pub fn find_windows_for_app(app: &ConfiguredApp) -> Vec<HWND> {
+    app_windows(app).into_iter().map(|(hwnd, _)| hwnd).collect()
+}
+
+fn app_windows(app: &ConfiguredApp) -> Vec<(HWND, WindowEntry)> {
+    let mut windows = exe_windows(&app.exe);
+    if !launches_web_app(&app.args) {
+        windows.retain(|(hwnd, entry)| !is_web_app_window(*hwnd, &entry.exe));
+    }
+    windows
+}
+
+fn exe_windows(exe_path: &str) -> Vec<(HWND, WindowEntry)> {
     let target = normalize_exe_path(exe_path);
     let mut state = EnumWindowsState {
         entries: Vec::new(),
@@ -434,6 +490,12 @@ pub fn find_window_for_exe(exe_path: &str) -> Option<HWND> {
         .entries
         .into_iter()
         .filter(|(_, entry)| normalize_exe_path(&entry.exe) == target)
+        .collect()
+}
+
+fn best_window(windows: Vec<(HWND, WindowEntry)>) -> Option<HWND> {
+    windows
+        .into_iter()
         .max_by_key(|(hwnd, entry)| {
             let uncloaked = u8::from(get_window_cloaked(*hwnd) == 0);
             let responsive = u8::from(!unsafe { IsHungAppWindow(*hwnd) }.as_bool());
@@ -443,26 +505,6 @@ pub fn find_window_for_exe(exe_path: &str) -> Option<HWND> {
             (uncloaked, responsive, u8::from(unowned), non_min, area)
         })
         .map(|(hwnd, _)| hwnd)
-}
-
-pub fn find_windows_for_exe(exe_path: &str) -> Vec<HWND> {
-    let target = normalize_exe_path(exe_path);
-    let mut state = EnumWindowsState {
-        entries: Vec::new(),
-    };
-    let _ = unsafe {
-        EnumWindows(
-            Some(enum_windows_cb),
-            LPARAM(&mut state as *mut EnumWindowsState as isize),
-        )
-    };
-
-    state
-        .entries
-        .into_iter()
-        .filter(|(_, entry)| normalize_exe_path(&entry.exe) == target)
-        .map(|(hwnd, _)| hwnd)
-        .collect()
 }
 
 pub fn find_pids_for_exe(exe_path: &str) -> Vec<u32> {
@@ -526,7 +568,7 @@ fn ensure_not_maximized(hwnd: HWND) {
 }
 
 pub fn attach_or_launch_app(app: &ConfiguredApp) -> Result<HWND> {
-    if let Some(hwnd) = find_window_for_exe(&app.exe) {
+    if let Some(hwnd) = find_window_for_app(app) {
         debug!(app = %app.name, hwnd = hwnd_to_u64(hwnd), "attaching to already running window");
         ensure_restored(hwnd);
         return Ok(hwnd);
@@ -558,7 +600,7 @@ pub fn attach_or_launch_app(app: &ConfiguredApp) -> Result<HWND> {
 
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
-        if let Some(hwnd) = find_window_for_exe(&app.exe) {
+        if let Some(hwnd) = find_window_for_app(app) {
             ensure_restored(hwnd);
             if let Some((_, _, w, h)) = get_client_rect_screen(hwnd)
                 && w >= 64
@@ -1137,7 +1179,7 @@ pub fn extract_exe_icon(exe_path: &str) -> Option<WindowIcon> {
 }
 
 pub fn extract_app_icon(exe_path: &str) -> Option<WindowIcon> {
-    if let Some(hwnd) = find_window_for_exe(exe_path)
+    if let Some(hwnd) = best_window(exe_windows(exe_path))
         && let Some(icon) = extract_window_icon(hwnd, exe_path)
     {
         return Some(icon);

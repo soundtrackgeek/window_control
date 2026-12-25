@@ -379,11 +379,11 @@ fn run_command(cli: Cli, headless: bool) -> Result<()> {
             let mut conn = rt.block_on(connect_and_auth(&host, &token, fp))?;
             maybe_save_tofu(&cfg_path, &conn.observed_fingerprint, &cli);
             let windows = rt.block_on(fetch_windows(&mut conn))?;
-            println!("{:<12} {:<8} {:<11} {:<36} EXE", "HWND", "PID", "SIZE", "TITLE");
+            println!("{:<12} {:<8} {:<11} {:<56} EXE", "HWND", "PID", "SIZE", "WINDOW");
             for w in windows {
                 let suffix = if w.elevated { " [admin]" } else { "" };
-                let max_title = 34usize.saturating_sub(suffix.len());
-                let raw_title: String = w.title.chars().take(max_title).collect();
+                let max_title = 54usize.saturating_sub(suffix.len());
+                let raw_title: String = w.label().chars().take(max_title).collect();
                 let title = format!("{raw_title}{suffix}");
                 let size = if w.minimized {
                     "minimized".to_string()
@@ -391,7 +391,7 @@ fn run_command(cli: Cli, headless: bool) -> Result<()> {
                     format!("{}x{}", w.width, w.height)
                 };
                 println!(
-                    "0x{:<10x} {:<8} {:<11} {:<36} {}",
+                    "0x{:<10x} {:<8} {:<11} {:<56} {}",
                     w.hwnd, w.pid, size, title, w.exe
                 );
             }

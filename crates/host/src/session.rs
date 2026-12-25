@@ -10,7 +10,7 @@ use crate::screensaver::{ScreensaverGuard, ScreensaverManager};
 use crate::window_mgr::{
     attach_or_launch_app, close_window_checked, close_windows_gracefully,
     collect_process_tree_pids, ensure_window_on_monitor, extract_app_icon, find_pids_for_exe,
-    find_window_for_exe, find_windows_for_exe, force_terminate_pids, get_window_cloaked,
+    find_window_for_app, find_windows_for_app, force_terminate_pids, get_window_cloaked,
     get_window_metadata, get_window_pid, get_window_title, hwnd_from_u64, hwnd_to_u64,
     is_current_process_elevated, is_process_elevated, is_window_responsive, is_window_valid,
     list_windows, resize_client_area,
@@ -315,7 +315,7 @@ async fn handle_connection(
                     .apps
                     .iter()
                     .map(|(id, app)| {
-                        let win = find_window_for_exe(&app.exe);
+                        let win = find_window_for_app(app);
                         let hwnd = win.map(hwnd_to_u64);
                         let elevated = win
                             .map(|h| is_process_elevated(get_window_pid(h)))
@@ -536,7 +536,7 @@ async fn handle_connection(
                 };
                 if force
                     && let Some(stream) = &active
-                    && find_windows_for_exe(&app_cfg.exe)
+                    && find_windows_for_app(&app_cfg)
                         .into_iter()
                         .any(|h| hwnd_to_u64(h) == stream.hwnd_raw)
                     && let Some(prev) = active.take()
@@ -544,7 +544,7 @@ async fn handle_connection(
                     prev.shutdown();
                 }
                 let outcome = tokio::task::spawn_blocking(move || {
-                    let hwnds = find_windows_for_exe(&app_cfg.exe);
+                    let hwnds = find_windows_for_app(&app_cfg);
                     if force {
                         let mut pids: Vec<u32> = hwnds.into_iter().map(get_window_pid).collect();
                         pids.extend(find_pids_for_exe(&app_cfg.exe));

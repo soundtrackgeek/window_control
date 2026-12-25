@@ -368,16 +368,16 @@ fn run_command(cli: Cli, headless: bool) -> Result<()> {
         }
         Commands::ListWindows => {
             let windows = list_windows();
-            println!("{:<12} {:<8} {:<11} {:<36} EXE", "HWND", "PID", "SIZE", "TITLE");
+            println!("{:<12} {:<8} {:<11} {:<56} EXE", "HWND", "PID", "SIZE", "WINDOW");
             for w in windows {
-                let title: String = w.title.chars().take(34).collect();
+                let title: String = w.label().chars().take(54).collect();
                 let size = if w.minimized {
                     "minimized".to_string()
                 } else {
                     format!("{}x{}", w.width, w.height)
                 };
                 println!(
-                    "0x{:<10x} {:<8} {:<11} {:<36} {}",
+                    "0x{:<10x} {:<8} {:<11} {:<56} {}",
                     w.hwnd, w.pid, size, title, w.exe
                 );
             }

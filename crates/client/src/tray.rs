@@ -49,6 +49,7 @@ const WM_SHOW_BALLOON: u32 = WM_APP + 2;
 const WM_RESTART_CLIENT: u32 = WM_APP + 3;
 const TRAY_ICON_ID: u32 = 1;
 
+const MAX_WINDOW_LABEL_CHARS: usize = 64;
 const ID_REFRESH: u32 = 1001;
 const ID_CREATE_SHORTCUTS: u32 = 1002;
 const ID_CHECK_UPDATES: u32 = 1003;
@@ -468,7 +469,7 @@ fn show_client_menu(hwnd: HWND, state: &TraySharedState) {
                 if id > ID_WIN_MAX {
                     break;
                 }
-                let short_title: String = w.title.chars().take(48).collect();
+                let short_title: String = w.label().chars().take(MAX_WINDOW_LABEL_CHARS).collect();
                 let admin_tag = if w.elevated { " [admin]" } else { "" };
                 append_menu_item(
                     hmenu,
@@ -521,7 +522,7 @@ fn show_client_menu(hwnd: HWND, state: &TraySharedState) {
                 if id > ID_CLOSE_WIN_MAX {
                     break;
                 }
-                let short_title: String = w.title.chars().take(48).collect();
+                let short_title: String = w.label().chars().take(MAX_WINDOW_LABEL_CHARS).collect();
                 let admin_tag = if w.elevated { " [admin]" } else { "" };
                 append_menu_item(
                     close_menu,
