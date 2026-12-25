@@ -131,6 +131,16 @@ pub fn default_apps() -> BTreeMap<String, ConfiguredApp> {
         },
     );
     apps.insert(
+        "fileseek".into(),
+        ConfiguredApp {
+            name: "FileSeek".into(),
+            exe: r"C:\Program Files\FileSeek\FileSeek.exe".into(),
+            args: Vec::new(),
+            working_dir: None,
+            capture_mode: CaptureMode::Client,
+        },
+    );
+    apps.insert(
         "flipside".into(),
         ConfiguredApp {
             name: "Flipside".into(),
@@ -268,6 +278,7 @@ mod tests {
         assert!(cfg.apps.contains_key("album-fixer"));
         assert!(cfg.apps.contains_key("aurora"));
         assert!(cfg.apps.contains_key("aurora-ng"));
+        assert!(cfg.apps.contains_key("fileseek"));
         assert!(cfg.apps.contains_key("flipside"));
         assert!(cfg.apps.contains_key("forever"));
         assert!(cfg.apps.contains_key("goodsync"));
