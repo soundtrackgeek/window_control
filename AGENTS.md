@@ -13,7 +13,11 @@
    - Add entry under appropriate category (Added, Changed, Fixed, Removed)
    - Include date in format YYYY-MM-DD
 
-3. **Commit and push changes**:
+3. **Run the tests**:
+   - Run `cargo test --workspace` after updating the version, README.md and CHANGELOG.md, and before committing
+   - All tests must pass. `version_sync` fails if the README "Features" heading or the latest CHANGELOG entry does not match the version in `Cargo.toml`
+
+4. **Commit and push changes**:
    - Use `git add` to stage all modified files (README.md, CHANGELOG.md, and code files)
    - Create descriptive commit message following existing style
    - Push to remote repository with `git push`
