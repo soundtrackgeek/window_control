@@ -195,8 +195,13 @@ impl InputInjector {
             return false;
         }
         let (sx, sy) = client_norm_to_screen(nx, ny, cx, cy, cw, ch);
+        // Inject a real mouse move first: `SetCursorPos` only repositions the pointer, so apps that
+        // hide it while typing (e.g. Windows Terminal) never see the movement and keep it hidden.
+        // The order matters: moving to where the pointer already is produces no movement at all.
+        let injected = self.send_mouse_move_abs(sx, sy);
+        // Then pin the exact pixel. Its failure is also the only sign of a UIPI block, because
+        // `SendInput` reports success even when the event is dropped.
         if let Err(err) = unsafe { SetCursorPos(sx, sy) } {
-            let fallback_ok = self.send_mouse_move_abs(sx, sy);
             if let Some(suppressed) =
                 take_rate_limited_warn(&mut self.last_cursor_warn, &mut self.suppressed_cursor_warns)
             {
@@ -208,13 +213,13 @@ impl InputInjector {
                     sx,
                     sy,
                     suppressed,
-                    fallback_ok,
+                    injected,
                     %desktop_status,
                     %fg_and_clip,
-                    "SetCursorPos failed; attempted SendInput absolute move fallback"
+                    "SetCursorPos failed; relying on SendInput absolute move"
                 );
             }
-            return fallback_ok;
+            return injected;
         }
         true
     }

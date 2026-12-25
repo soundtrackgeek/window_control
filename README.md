@@ -6,7 +6,7 @@ Instead of pulling over your entire desktop with RDP or locking your active cons
 
 ---
 
-## Features (v0.9.2)
+## Features (v0.9.3)
 
 - **Streaming Badge:** Every streamed window shows a small blue broadcast badge on its taskbar button, so remote apps are easy to tell apart from local ones. If it is missing, turn on **Show badges on taskbar apps** in Windows taskbar settings.
 - **System Tray Launcher (`window-control tray` / `window-controlw.exe`):** Persistent Windows notification-area launcher on `Keiya` with zero console window, live configured-app status (`●` running / `○` stopped), host elevation status (`admin` / `non-elevated`), `Open Windows` submenu, **`Close Remote App` submenu** (graceful `WM_CLOSE` + nested `Force Close (Terminate)` for running configured apps and open windows, including `[admin]` badges for elevated windows), Start Menu shortcut creation, and integrated Git updates for both Client and Host. Host also supports a companion tray icon via `window-control-hostw.exe serve` (or `--tray`).
@@ -24,7 +24,7 @@ Instead of pulling over your entire desktop with RDP or locking your active cons
 - **Host Auto-Mute & Safe Restore:** Mutes active physical render endpoints (`IAudioEndpointVolume`) on `JornComputer` while streaming app audio — tracking and restoring only endpoints it muted — on session close, error, or `Ctrl+C`.
 - **Adaptive Client Playback:** Plays decoded audio via `cpal` and a lock-free `rtrb` jitter buffer with stateful stereo resampling, channel mixing, silence suppression handling, and PLC/ramp-to-zero underrun smoothing.
 - **Launch-or-Attach Semantics:** Looking up an `app_id` attaches to an already-open window (restoring it if minimized) without restarting it, or launches the executable and waits for its window if closed.
-- **Native Input & Resizing:** Forwards mouse moves, clicks (`Left`/`Right`/`Middle`/`X1`/`X2`), vertical & horizontal wheel events, and hardware scan-code keyboard events (including extended keys) across multi-monitor virtual-desktop coordinates (`SetCursorPos` with `SendInput` `MOUSEEVENTF_VIRTUALDESK` fallback). Resizing the local viewer window resizes the remote client area (`SetWindowPos`) while keeping the visible DWM frame clamped inside the monitor's work area so offscreen edges are never clipped. A remote window that is maximized on a larger host monitor is un-maximized and fitted to the viewer, and anything that cannot be resized is letterboxed instead of stretched.
+- **Native Input & Resizing:** Forwards mouse moves, clicks (`Left`/`Right`/`Middle`/`X1`/`X2`), vertical & horizontal wheel events, and hardware scan-code keyboard events (including extended keys) across multi-monitor virtual-desktop coordinates (`SendInput` `MOUSEEVENTF_VIRTUALDESK` moves, pinned to the exact pixel with `SetCursorPos`). Resizing the local viewer window resizes the remote client area (`SetWindowPos`) while keeping the visible DWM frame clamped inside the monitor's work area so offscreen edges are never clipped. A remote window that is maximized on a larger host monitor is un-maximized and fitted to the viewer, and anything that cannot be resized is letterboxed instead of stretched.
 - **Screensaver Handling:** Wakes an active screensaver and holds `SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)` on a dedicated keep-awake thread while a stream is active, releasing it when the session ends.
 
 ---
